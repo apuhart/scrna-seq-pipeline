@@ -1,0 +1,2578 @@
+---
+title: "scRNA-seq des neurones sensoriels DRG dérivés d'iPSC"
+subtitle: "Contrôle vs Friedreich's Ataxia — analyse par division (Div40 / Div80)"
+author: "A-P. Uhart"
+date: today
+abstract: |
+  Pipeline single-cell (10x Genomics) de neurones sensoriels de ganglion rachidien
+  postérieur (DRG) dérivés d'iPSC, différenciés à Div40 et Div80, en condition
+  Contrôle et Friedreich's Ataxia (FA). Le workflow couvre le contrôle qualité
+  (scDblFinder + decontX), l'intégration Liger (iNMF) avec optimisation non
+  supervisée du clustering (silhouette + pureté biologique DRG en diagnostic),
+  l'annotation consensus multi-méthodes (SingleR + ScType + module scores), la
+  trajectoire de différenciation (Slingshot), et la lecture pathologique
+  spécifique à FA (axe FXN / stress mitochondrial et oxydatif, abondance
+  différentielle et expression différentielle pseudobulk Ctrl vs FA).
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    toc-location: left
+    toc-title: "Navigation"
+    code-fold: true
+    code-summary: "Voir le code"
+    code-tools: true
+    code-link: true
+    number-sections: true
+    df-print: paged
+    theme:
+      light: flatly
+      dark: darkly
+    highlight-style:
+      light: github
+      dark: dracula
+    css: custom.scss
+    fig-width: 14
+    fig-height: 7
+    embed-resources: true
+    lightbox: true
+    grid:
+      sidebar-width: 250px
+execute:
+  echo: false
+  warning: false
+  message: false
+  cache: false
+---
+
+```{r}
+#| label: setup
+#| cache: false
+
+params <- list(
+  base_dir       = "/home/apuhart/Downloads/DRGO/outs/per_sample_outs/",
+  min_features   = 500,
+  max_features   = 25000,
+  max_mt         = 5,
+  max_decontx    = 0.5,
+  cache_dir      = "cache_bydiv",
+  optim_metric   = "silhouette",  # "silhouette" (défaut, non supervisé) ou "purity" (biologique)
+  sil_subsample  = 5000,          # sous-échantillonnage pour le calcul de silhouette (O(n^2) en mémoire)
+  liger_k        = 20,
+  hvg_n          = 3000,
+  seed           = 42
+)
+
+set.seed(params$seed)
+options(future.globals.maxSize = 20 * 1024^3)
+dir.create(params$cache_dir, showWarnings = FALSE)
+```
+
+```{r}
+#| label: libraries
+#| cache: false
+
+suppressPackageStartupMessages({
+  library(Seurat)
+  library(rliger)
+  library(ggplot2)
+  library(dplyr)
+  library(tidyr)
+  library(ggrepel)
+  library(scDblFinder)
+  library(SingleCellExperiment)
+  library(celda)
+  library(BiocParallel)
+  library(DT)
+  library(writexl)
+  library(patchwork)
+  library(tibble)
+  library(SingleR)
+  library(celldex)
+  library(HGNChelper)
+  library(openxlsx)
+  library(pheatmap)
+  library(RColorBrewer)
+  library(cluster)        # silhouette
+})
+
+# Paquets optionnels (chargés à la demande dans les sections concernées) :
+# slingshot, DESeq2 — voir le bloc "Reproductibilité" ci-dessous.
+```
+
+```{r}
+#| label: pkg-check
+#| code-fold: false
+
+## Vérification non bloquante des dépendances optionnelles.
+optional_pkgs <- c("slingshot", "DESeq2")
+missing_opt   <- optional_pkgs[!vapply(optional_pkgs, requireNamespace,
+                                       logical(1), quietly = TRUE)]
+HAS_SLINGSHOT <- requireNamespace("slingshot", quietly = TRUE)
+HAS_DESEQ2    <- requireNamespace("DESeq2",    quietly = TRUE)
+if (length(missing_opt) > 0) {
+  message("Paquets optionnels manquants (certaines sections seront ignorées) : ",
+          paste(missing_opt, collapse = ", "))
+}
+```
+
+---
+
+::: {.callout-note title="Contexte biologique"}
+**Modèle** : neurones sensoriels (DRG) dérivés d'iPSC, différenciés à **Div40** et
+**Div80**, en condition **Contrôle** et **FA** (*Friedreich's Ataxia* — déficit en
+frataxine, gène **FXN**).
+
+**Question** : caractériser la composition cellulaire et la maturation des cultures,
+puis identifier les altérations FA — en particulier l'axe FXN / dysfonction
+mitochondriale et le stress oxydatif, signature centrale de la pathologie.
+
+**Stratégie** : échantillons mergés par *division × condition* (4 groupes). QC avec
+scDblFinder + decontX. Intégration **Liger (iNMF)** avec **optimisation non supervisée
+du clustering** (silhouette sur l'espace iNMF, pureté biologique DRG en diagnostic
+secondaire). La combinaison résolution × dimensions maximisant la métrique retenue
+définit le clustering final et l'**UMAP unique** utilisé dans tout le document.
+Annotation consensus (SingleR + ScType + module scores), trajectoire de
+différenciation (Slingshot), lecture FA (FXN / stress), abondance et expression
+différentielles Ctrl vs FA.
+:::
+
+::: {.callout-tip collapse="true" title="Reproductibilité & exécution"}
+- **Données** : sorties Cell Ranger par échantillon dans `params$base_dir`
+  (`sample_filtered_feature_bc_matrix/`). Adaptez ce chemin avant exécution.
+- **Cache** : les étapes coûteuses (QC, intégration, annotation, pseudotemps,
+  pseudobulk) sont mises en cache dans `params$cache_dir`. Supprimez le dossier
+  pour forcer un recalcul complet.
+- **Environnement conseillé** : `renv::init()` puis `renv::snapshot()` pour figer
+  les versions des paquets (Seurat ≥ 5, rliger ≥ 2). Un `sessionInfo()` complet
+  est inclus en fin de document.
+- **Dépendances optionnelles** : `slingshot` (pseudotemps) et `DESeq2`
+  (pseudobulk). Installez via Bioconductor :
+  `BiocManager::install(c("slingshot", "DESeq2"))`.
+- **Graine** : `params$seed` (42) propagée à toutes les étapes stochastiques.
+:::
+
+---
+
+```{r}
+#| label: load-and-qc
+
+cache_path_raw <- file.path(params$cache_dir, "raw_list.rds")
+
+if (file.exists(cache_path_raw)) {
+  raw_list <- readRDS(cache_path_raw)
+} else {
+  samples  <- list.dirs(params$base_dir, full.names = FALSE, recursive = FALSE)
+  raw_list <- lapply(setNames(samples, samples), function(sample) {
+    message("Processing: ", sample)
+    data <- Read10X(data.dir = file.path(params$base_dir, sample,
+                                         "sample_filtered_feature_bc_matrix"))
+    obj  <- CreateSeuratObject(counts = data, project = sample)
+    obj$sample    <- sample
+    obj$condition <- ifelse(grepl("Ctrl", sample), "Ctrl", "FA")
+    obj$time      <- ifelse(grepl("Div40", sample), "Div40", "Div80")
+    obj$sex       <- ifelse(grepl("Ctrl3|FA3", sample), "Female", "Male")
+    obj[["percent.mt"]] <- PercentageFeatureSet(obj, pattern = "^MT-")
+    sce <- as.SingleCellExperiment(obj)
+    set.seed(params$seed); sce <- scDblFinder(sce, verbose = FALSE)
+    obj$doublet_class <- sce$scDblFinder.class
+    obj$doublet_score <- sce$scDblFinder.score
+    sce_raw <- SingleCellExperiment(assays = list(counts = GetAssayData(obj, layer = "counts")))
+    set.seed(params$seed); sce_raw <- decontX(sce_raw, verbose = FALSE)
+    obj$decontX_score <- sce_raw$decontX_contamination
+    obj$pass_filter <- (
+      obj$nFeature_RNA  >= params$min_features &
+      obj$nFeature_RNA  <= params$max_features &
+      obj$percent.mt    <  params$max_mt       &
+      obj$doublet_class == "singlet"           &
+      obj$decontX_score <  params$max_decontx
+    )
+    cells_before <- ncol(obj); cells_after <- sum(obj$pass_filter)
+    message(sprintf("  %s : %d -> %d cells retained (%.1f %%)",
+                    sample, cells_before, cells_after,
+                    100 * cells_after / cells_before))
+    obj
+  })
+  saveRDS(raw_list, cache_path_raw)
+}
+
+seurat_list <- lapply(raw_list, function(obj) subset(obj, subset = pass_filter == TRUE))
+```
+
+```{r}
+#| label: build-pre-df
+
+pre_df <- lapply(names(raw_list), function(s) {
+  obj <- raw_list[[s]]
+  data.frame(
+    sample        = s,
+    condition     = obj$condition,
+    time          = obj$time,
+    sex           = obj$sex,
+    nFeature_RNA  = obj$nFeature_RNA,
+    nCount_RNA    = obj$nCount_RNA,
+    percent.mt    = obj$percent.mt,
+    doublet_class = obj$doublet_class,
+    doublet_score = obj$doublet_score,
+    decontX_score = obj$decontX_score,
+    pass_filter   = obj$pass_filter
+  )
+}) |> bind_rows()
+
+dbl_cols  <- c("singlet" = "#1F77B4", "doublet" = "#D62728")
+pass_cols <- c("TRUE"    = "#2CA02C", "FALSE"   = "#D62728")
+```
+
+---
+
+# QC — Diagnostics pré-filtre {#sec-qc}
+
+## Doublets {.tabset}
+
+::: {.panel-tabset}
+
+### Taux de doublets par échantillon
+
+```{r}
+#| label: fig-dbl-rate
+#| fig-height: 5
+
+dbl_rate <- pre_df |>
+  group_by(sample, time, condition, sex) |>
+  summarise(n_total = n(), n_doublet = sum(doublet_class == "doublet"),
+            pct_dbl = 100 * n_doublet / n_total, .groups = "drop")
+
+ggplot(dbl_rate, aes(x = reorder(sample, pct_dbl), y = pct_dbl, fill = condition)) +
+  geom_col(width = 0.7) +
+  geom_hline(yintercept = 10, linetype = "dashed", colour = "grey40") +
+  geom_text(aes(label = sprintf("%.1f%%", pct_dbl)), hjust = -0.1, size = 3.2) +
+  scale_fill_manual(values = c("Ctrl" = "#1F77B4", "FA" = "#FF7F0E")) +
+  coord_flip(ylim = c(0, max(dbl_rate$pct_dbl) * 1.15)) +
+  facet_wrap(~time, scales = "free_y") +
+  labs(title = "Doublet rate per sample (scDblFinder)",
+       subtitle = "Dashed line = 10% reference threshold",
+       x = NULL, y = "% doublets") +
+  theme_classic(base_size = 12) +
+  theme(legend.position = "bottom")
+```
+
+### Distribution des scores doublets
+
+```{r}
+#| label: fig-dbl-dist
+#| fig-width: 14
+#| fig-height: 6
+
+ggplot(pre_df, aes(x = doublet_score, fill = doublet_class)) +
+  geom_histogram(bins = 60, alpha = 0.8, position = "identity") +
+  scale_fill_manual(values = dbl_cols) +
+  geom_vline(xintercept = 0.5, linetype = "dashed", colour = "black") +
+  facet_wrap(~sample, ncol = 4) +
+  labs(title = "Doublet score distribution per sample",
+       x = "scDblFinder score", y = "Count", fill = NULL) +
+  theme_classic(base_size = 11) +
+  theme(legend.position = "top", strip.text = element_text(size = 8))
+```
+
+### nFeature — singlet vs doublet
+
+```{r}
+#| label: fig-dbl-nfeat
+#| fig-width: 14
+#| fig-height: 6
+
+ggplot(pre_df, aes(x = sample, y = nFeature_RNA, fill = doublet_class)) +
+  geom_violin(scale = "width", alpha = 0.85, position = position_dodge(0.9)) +
+  geom_boxplot(width = 0.08, outlier.size = 0.3,
+               position = position_dodge(0.9), fill = "white", alpha = 0.6) +
+  scale_fill_manual(values = dbl_cols) +
+  scale_y_log10() +
+  facet_wrap(~time, scales = "free_x") +
+  labs(title = "nFeature RNA — singlet vs doublet",
+       x = NULL, y = "nFeature (log10)", fill = NULL) +
+  theme_classic(base_size = 11) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1), legend.position = "top")
+```
+
+:::
+
+## Mitochondrial % {.tabset}
+
+::: {.panel-tabset}
+
+### Distribution %MT par échantillon
+
+```{r}
+#| label: fig-mt-dist
+#| fig-width: 14
+#| fig-height: 6
+
+ggplot(pre_df, aes(x = sample, y = percent.mt, fill = condition)) +
+  geom_violin(scale = "width", alpha = 0.85) +
+  geom_boxplot(width = 0.08, outlier.size = 0.3, fill = "white", alpha = 0.7) +
+  geom_hline(yintercept = params$max_mt, linetype = "dashed", colour = "#D62728") +
+  scale_fill_manual(values = c("Ctrl" = "#1F77B4", "FA" = "#FF7F0E")) +
+  facet_wrap(~time, scales = "free_x") +
+  labs(title = "Mitochondrial % per sample",
+       subtitle = paste0("Dashed line = filter threshold (", params$max_mt, "%)"),
+       x = NULL, y = "% MT reads", fill = NULL) +
+  theme_classic(base_size = 11) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1), legend.position = "top")
+```
+
+### %MT vs nFeature
+
+```{r}
+#| label: fig-mt-nfeat
+#| fig-width: 14
+#| fig-height: 10
+
+ggplot(pre_df, aes(x = nFeature_RNA, y = percent.mt, colour = doublet_class)) +
+  geom_point(size = 0.4, alpha = 0.5) +
+  scale_colour_manual(values = dbl_cols) +
+  geom_hline(yintercept = params$max_mt,       linetype = "dashed", colour = "grey30") +
+  geom_vline(xintercept = params$min_features, linetype = "dashed", colour = "#E377C2") +
+  geom_vline(xintercept = params$max_features, linetype = "dashed", colour = "#9467BD") +
+  scale_x_log10() +
+  facet_wrap(~sample, ncol = 4) +
+  labs(title = "% MT vs nFeature — coloured by doublet class",
+       x = "nFeature (log10)", y = "% MT", colour = NULL) +
+  theme_classic(base_size = 10) +
+  theme(legend.position = "top", strip.text = element_text(size = 8))
+```
+
+:::
+
+## Ambient RNA — decontX {.tabset}
+
+::: {.panel-tabset}
+
+### Score de contamination par échantillon
+
+```{r}
+#| label: fig-decontx-dist
+#| fig-width: 14
+#| fig-height: 6
+
+ggplot(pre_df, aes(x = sample, y = decontX_score, fill = condition)) +
+  geom_violin(scale = "width", alpha = 0.85) +
+  geom_boxplot(width = 0.08, outlier.size = 0.3, fill = "white", alpha = 0.7) +
+  geom_hline(yintercept = params$max_decontx, linetype = "dashed", colour = "#D62728") +
+  scale_fill_manual(values = c("Ctrl" = "#1F77B4", "FA" = "#FF7F0E")) +
+  facet_wrap(~time, scales = "free_x") +
+  labs(title = "decontX ambient contamination score per sample",
+       subtitle = paste0("Dashed line = filter threshold (", params$max_decontx, ")"),
+       x = NULL, y = "Contamination score (0-1)", fill = NULL) +
+  theme_classic(base_size = 11) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1), legend.position = "top")
+```
+
+### Densité du score de contamination
+
+```{r}
+#| label: fig-decontx-density
+#| fig-width: 14
+#| fig-height: 6
+
+ggplot(pre_df, aes(x = decontX_score, fill = condition, colour = condition)) +
+  geom_density(alpha = 0.35) +
+  geom_vline(xintercept = params$max_decontx, linetype = "dashed", colour = "grey30") +
+  scale_fill_manual(values  = c("Ctrl" = "#1F77B4", "FA" = "#FF7F0E")) +
+  scale_colour_manual(values = c("Ctrl" = "#1F77B4", "FA" = "#FF7F0E")) +
+  facet_wrap(~sample, ncol = 4) +
+  labs(title = "decontX contamination density",
+       x = "Contamination score", y = "Density", fill = NULL, colour = NULL) +
+  theme_classic(base_size = 10) +
+  theme(legend.position = "top", strip.text = element_text(size = 8))
+```
+
+:::
+
+## Impact du filtre {.tabset}
+
+::: {.panel-tabset}
+
+### Cellules perdues par critère
+
+```{r}
+#| label: fig-filter-impact
+#| fig-height: 6
+
+filter_impact <- pre_df |>
+  group_by(sample, time, condition) |>
+  summarise(
+    total          = n(),
+    fail_low_feat  = sum(nFeature_RNA  <  params$min_features),
+    fail_high_feat = sum(nFeature_RNA  >  params$max_features),
+    fail_mt        = sum(percent.mt    >= params$max_mt),
+    fail_doublet   = sum(doublet_class == "doublet"),
+    fail_decontX   = sum(decontX_score >= params$max_decontx),
+    retained       = sum(pass_filter),
+    .groups = "drop"
+  ) |>
+  pivot_longer(cols = starts_with("fail_"),
+               names_to = "filter", values_to = "n_lost") |>
+  mutate(
+    pct_lost = 100 * n_lost / total,
+    filter   = recode(filter,
+      fail_low_feat  = paste0("Low nFeature (<", params$min_features, ")"),
+      fail_high_feat = paste0("High nFeature (>", params$max_features, ")"),
+      fail_mt        = paste0("High %MT (>=", params$max_mt, "%)"),
+      fail_doublet   = "Doublet",
+      fail_decontX   = paste0("High decontX (>=", params$max_decontx, ")")
+    )
+  )
+
+filter_cols <- c("#FFBB78", "#FF7F0E", "#D62728", "#9467BD", "#17BECF") |>
+  setNames(unique(filter_impact$filter))
+
+ggplot(filter_impact, aes(x = reorder(sample, -total), y = pct_lost, fill = filter)) +
+  geom_col(position = "stack", width = 0.75, alpha = 0.9) +
+  scale_fill_manual(values = filter_cols) +
+  facet_wrap(~time, scales = "free_x") +
+  labs(title = "% cells removed by each filter criterion",
+       subtitle = "Note: a single cell can fail multiple criteria",
+       x = NULL, y = "% cells failing criterion", fill = "Filter") +
+  theme_classic(base_size = 11) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1), legend.position = "bottom")
+```
+
+### Avant / après filtrage
+
+```{r}
+#| label: fig-before-after
+#| fig-height: 5
+
+before_after <- pre_df |>
+  group_by(sample, time, condition, sex) |>
+  summarise(before = n(), after = sum(pass_filter), .groups = "drop") |>
+  pivot_longer(cols = c(before, after), names_to = "stage", values_to = "n_cells") |>
+  mutate(stage = factor(stage, levels = c("before", "after")))
+
+ggplot(before_after,
+       aes(x = reorder(sample, -n_cells), y = n_cells, fill = stage, alpha = stage)) +
+  geom_col(position = "dodge", width = 0.7) +
+  scale_fill_manual(values  = c("before" = "#AEC7E8", "after" = "#1F77B4")) +
+  scale_alpha_manual(values = c("before" = 0.6, "after" = 1.0)) +
+  geom_text(aes(label = n_cells), position = position_dodge(0.7),
+            vjust = -0.4, size = 2.8) +
+  facet_wrap(~time, scales = "free_x") +
+  labs(title = "Cell counts before and after filtering",
+       x = NULL, y = "Number of cells", fill = NULL, alpha = NULL) +
+  theme_classic(base_size = 11) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1), legend.position = "top")
+```
+
+:::
+
+---
+
+# Résumé QC post-filtre {#sec-qc-summary}
+
+```{r}
+#| label: tbl-filter-summary
+
+filter_summary <- lapply(names(seurat_list), function(s) {
+  obj <- seurat_list[[s]]
+  data.frame(
+    sample          = s,
+    condition       = unique(obj$condition),
+    time            = unique(obj$time),
+    sex             = unique(obj$sex),
+    n_after_filter  = ncol(obj),
+    median_nFeature = median(obj$nFeature_RNA),
+    median_nCount   = median(obj$nCount_RNA),
+    mean_pct_mt     = round(mean(obj$percent.mt), 3),
+    mean_decontX    = round(mean(obj$decontX_score), 3)
+  )
+}) |> bind_rows()
+
+DT::datatable(filter_summary, options = list(scrollX = TRUE))
+```
+
+```{r}
+#| label: merge-groups
+
+cache_path_merged <- file.path(params$cache_dir, "main_list_raw.rds")
+
+if (file.exists(cache_path_merged)) {
+  main_list <- readRDS(cache_path_merged)
+} else {
+  make_merged <- function(pattern, project_name) {
+    sel <- names(seurat_list)[grepl(pattern, names(seurat_list))]
+    merge(x = seurat_list[[sel[1]]],
+          y = lapply(sel[-1], function(s) seurat_list[[s]]),
+          add.cell.ids = sel, project = project_name)
+  }
+  main_list <- list(
+    Ctrl_Div40 = make_merged("Ctrl.*Div40|Div40.*Ctrl", "Ctrl_Div40"),
+    Ctrl_Div80 = make_merged("Ctrl.*Div80|Div80.*Ctrl", "Ctrl_Div80"),
+    FA_Div40   = make_merged("FA.*Div40|Div40.*FA",     "FA_Div40"),
+    FA_Div80   = make_merged("FA.*Div80|Div80.*FA",     "FA_Div80")
+  )
+  saveRDS(main_list, cache_path_merged)
+}
+```
+
+---
+
+# QC par groupe {#sec-qc-group}
+
+::: {.callout-note}
+Les 4 groupes sont évalués séparément afin de détecter d'éventuels biais techniques
+liés au temps de différenciation ou à la condition pathologique.
+:::
+
+::: {.panel-tabset}
+
+```{r}
+#| label: qc-group-plots
+#| results: asis
+#| fig-height: 6
+
+for (grp in names(main_list)) {
+  cat(paste0("\n\n## ", grp, "\n\n"))
+  cat("::: {.panel-tabset}\n\n")
+  obj <- main_list[[grp]]
+  obj[["percent.mt"]] <- PercentageFeatureSet(obj, pattern = "^MT-")
+  cat("### Par échantillon\n\n")
+  print(VlnPlot(obj, features = c("nFeature_RNA","nCount_RNA","percent.mt"),
+                group.by = "sample", alpha = 0.1))
+  cat("\n\n### Par sexe\n\n")
+  print(VlnPlot(obj, features = c("nFeature_RNA","nCount_RNA","percent.mt"),
+                group.by = "sex", alpha = 0.1))
+  cat("\n\n:::\n\n")
+}
+```
+
+:::
+
+---
+
+# Intégration Liger (iNMF) {#sec-liger}
+
+::: {.callout-note}
+**Liger (iNMF)** intègre les échantillons en apprenant des facteurs de variation partagés
+et spécifiques à chaque sample. La sélection de gènes combine les **HVG Seurat** (vst,
+`r ifelse(exists("params"), params$hvg_n, 3000)` gènes) et l'**union des marqueurs DRG d'intérêt**, afin de
+garantir que les gènes discriminants pour la biologie restent dans l'espace latent.
+
+**Optimisation du clustering** : pour chaque combinaison *résolution × dimensions iNMF*,
+on calcule (i) la **silhouette** moyenne dans l'espace iNMF (métrique non supervisée,
+robuste, sous-échantillonnée pour la mémoire) et (ii) la **pureté biologique DRG**
+(diagnostic : proportion moyenne pondérée du type DRG dominant par cluster, sur la base
+des scores d'expression des 11 signatures DRG). La combinaison maximisant la métrique
+`params$optim_metric` définit le clustering final et l'**UMAP unique** du document.
+
+::: {.callout-tip}
+Le choix par défaut (`silhouette`) évite la circularité d'une optimisation guidée par les
+mêmes marqueurs qui serviront ensuite à l'annotation. La pureté DRG reste affichée comme
+contrôle biologique de cohérence.
+:::
+:::
+
+::: {.panel-tabset}
+
+```{r}
+#| label: fn-liger
+
+cluster_palette <- c(
+  "#1F77B4","#D62728","#2CA02C","#FF7F0E","#9467BD",
+  "#8C564B","#E377C2","#17BECF","#BCBD22","#7F7F7F",
+  "#AEC7E8","#FFBB78","#98DF8A","#FF9896","#C5B0D5",
+  "#F7B6D2","#C49C94","#DBD8E3","#9EDAE5","#CEDB9C",
+  "#6B4C9A","#E6550D","#31A354","#756BB1","#636363"
+)
+
+# Marqueurs DRG / programme de différenciation forcés dans l'espace LIGER.
+mes_markers <- list(
+  "Pan-neuronal"              = c("RBFOX3","TUBB3","MAP2","STMN2","ELAVL3","SNAP25"),
+  "Nociceptor_peptidergic"    = c("NTRK1","CALCA","TAC1","TRPV1","SCN10A"),
+  "Nociceptor_nonpeptidergic" = c("MRGPRD","P2RX3","RET","GFRA2"),
+  "Proprioceptor"             = c("NTRK3","PVALB","RUNX3","ETV4","SPP1","CNTNAP2"),
+  "Mechanoreceptor"           = c("NEFH","NTRK2","MAFB","PIEZO2","CALB2"),
+  "LTMR_C"                    = c("TH","NPY2R","P2RX3"),
+  "Satellite_glia"            = c("APOE","FABP7","GLUL","SLC1A3","GJB6"),
+  "Schwann"                   = c("SOX10","MPZ","MBP","S100B"),
+  "Fibroblast"                = c("COL1A1","DCN","PDGFRA","LUM"),
+  "Proliferating"             = c("MKI67","TOP2A","PCNA","UBE2C"),
+  "Progenitor_neural_crest"   = c("SOX2","PAX3","TWIST1","NGFR","FOXD3"),
+  "Neurogenesis"              = c("NEUROG1","NEUROG2","ASCL1","HES6","DCX"),
+  "FXN_pathway"               = c("FXN","ISCU","NFS1","GLRX5","FDXR","ACO2"),
+  "Mito_stress"               = c("PINK1","PRKN","BNIP3","ATF4","DDIT3","HSPA5"),
+  "Oxidative_stress"          = c("SOD2","CAT","GPX4","NFE2L2","HMOX1")
+)
+
+# Signatures DRG pour le diagnostic de pureté biologique (11 types).
+drg_optim_signatures <- list(
+  Nociceptor_peptidergic    = c("NTRK1","CALCA","TAC1","TRPV1","SCN10A","GAL","VIP"),
+  Nociceptor_nonpeptidergic = c("MRGPRD","P2RX3","GFRA2","RET","RUNX1","CNGA3","MRGPRE"),
+  Proprioceptor             = c("NTRK3","PVALB","RUNX3","SPP1","CNTNAP2","NEFH","ETV4"),
+  Mechanoreceptor_Ab        = c("NEFH","NTRK2","MAFB","CALB2","PIEZO2","KCNQ5"),
+  LTMR_C                    = c("TH","NPY2R","P2RX3","GINIP"),
+  Thermoreceptor            = c("TRPM8","TRPV3","TRPA1","CACNA1H"),
+  Satellite_glia            = c("APOE","FABP7","GLUL","SLC1A3","GJB6","PTGDS"),
+  Schwann                   = c("SOX10","MPZ","MBP","S100B","CDH19","PRX"),
+  Fibroblast                = c("COL1A1","DCN","GJA1","COL3A1","PDGFRA","LUM"),
+  Endothelial               = c("PECAM1","CLDN5","VWF","ERG","PLVAP"),
+  Proliferating             = c("TOP2A","MKI67","PCNA","CENPF","UBE2C")
+)
+
+make_cols <- function(obj) {
+  n <- length(levels(obj$seurat_clusters))
+  setNames(colorRampPalette(cluster_palette)(n), levels(obj$seurat_clusters))
+}
+
+plot_dimplots <- function(obj, grp) {
+  clust_cols <- make_cols(obj)
+  suffix     <- paste0("res=", obj@misc$best_res, ", dims 1:", obj@misc$best_dims)
+  cat("\n\n")
+  print(DimPlot(obj, label = TRUE, reduction = "umap", cols = clust_cols) +
+          ggtitle(paste0(grp, " — Clusters (", suffix, ")")))
+  cat("\n\n")
+  print(DimPlot(obj, group.by = "sample") +
+          ggtitle(paste0(grp, " — by sample")))
+  cat("\n\n")
+  print(DimPlot(obj, group.by = "sex",
+                cols = c("Female" = "#E377C2", "Male" = "#1F77B4")) +
+          ggtitle(paste0(grp, " — by sex")))
+  cat("\n\n")
+  print(DimPlot(obj, split.by = "sample", cols = clust_cols) +
+          ggtitle(paste0(grp, " — split by sample")))
+  cat("\n\n")
+}
+
+# Silhouette moyenne (sous-échantillonnée : dist() est O(n^2) en mémoire).
+compute_silhouette <- function(embeddings, clusters,
+                               max_cells = params$sil_subsample,
+                               seed = params$seed) {
+  n_cl <- length(unique(clusters))
+  if (n_cl < 2 || n_cl > 50) return(NA_real_)
+  if (nrow(embeddings) > max_cells) {
+    set.seed(seed)
+    idx        <- sample(seq_len(nrow(embeddings)), max_cells)
+    embeddings <- embeddings[idx, , drop = FALSE]
+    clusters   <- clusters[idx]
+  }
+  if (length(unique(clusters)) < 2) return(NA_real_)
+  dist_mat <- dist(embeddings)
+  sil      <- cluster::silhouette(as.integer(factor(clusters)), dist_mat)
+  if (length(sil) <= 1 || all(is.na(sil[, "sil_width"]))) return(NA_real_)
+  mean(sil[, "sil_width"], na.rm = TRUE)
+}
+
+# Type DRG dominant par cellule (score = expression moyenne de la signature).
+compute_drg_celltype <- function(obj, signatures) {
+  expr_mat  <- Seurat::GetAssayData(obj, assay = "RNA", layer = "data")
+  score_mat <- sapply(names(signatures), function(pop) {
+    genes <- intersect(signatures[[pop]], rownames(expr_mat))
+    if (length(genes) < 2) return(rep(0, ncol(expr_mat)))
+    Matrix::colMeans(expr_mat[genes, , drop = FALSE])
+  })
+  apply(score_mat, 1, function(x) if (max(x) == 0) "Unknown" else names(which.max(x)))
+}
+
+# Pureté pondérée d'un clustering par rapport aux types DRG.
+compute_purity <- function(clusters, celltypes) {
+  ct_table <- table(clusters, celltypes)
+  purity_per_cluster <- apply(ct_table, 1, max) / rowSums(ct_table)
+  weighted.mean(purity_per_cluster, rowSums(ct_table))
+}
+
+run_liger <- function(obj, grp) {
+  tryCatch({
+    obj[["RNA"]] <- JoinLayers(obj[["RNA"]])
+    if ("scale.data" %in% Layers(obj[["RNA"]])) {
+      obj[["RNA"]] <- subset(obj[["RNA"]],
+                             layers = setdiff(Layers(obj[["RNA"]]), "scale.data"))
+    }
+
+    obj <- NormalizeData(obj, verbose = FALSE)
+
+    # ── HVG Seurat + union avec les marqueurs d'intérêt ──────────────────────
+    obj <- FindVariableFeatures(obj, selection.method = "vst",
+                                nfeatures = params$hvg_n, verbose = FALSE)
+    hvg          <- VariableFeatures(obj)
+    mes_genes_ok <- intersect(unique(unlist(mes_markers)), rownames(obj))
+    genes_liger  <- unique(c(hvg, mes_genes_ok))
+    message("  HVG = ", length(hvg), " | marqueurs = ", length(mes_genes_ok),
+            " | total LIGER = ", length(genes_liger))
+
+    sample_list <- SplitObject(obj, split.by = "sample")
+    mat_list    <- lapply(sample_list, function(s) {
+      GetAssayData(s, assay = "RNA", layer = "counts")
+    })
+
+    liger_obj <- rliger::createLiger(mat_list)
+    liger_obj <- rliger::normalize(liger_obj)
+
+    # On force la sélection de gènes (HVG ∪ marqueurs) plutôt que selectGenes().
+    genes_liger <- intersect(genes_liger, rownames(rliger::rawData(liger_obj)[[1]]))
+    liger_obj@varFeatures <- genes_liger
+
+    liger_obj <- rliger::scaleNotCenter(liger_obj)
+    liger_obj <- rliger::runIntegration(liger_obj, k = params$liger_k)
+    liger_obj <- rliger::quantileNorm(liger_obj)
+
+    h_norm       <- liger_obj@H.norm
+    common_cells <- intersect(rownames(h_norm), colnames(obj))
+    obj          <- obj[, common_cells]
+    h_norm       <- h_norm[common_cells, , drop = FALSE]
+
+    obj[["iNMF"]] <- CreateDimReducObject(
+      embeddings = as.matrix(h_norm), key = "iNMF_", assay = "RNA"
+    )
+    obj[["RNA"]] <- JoinLayers(obj[["RNA"]])
+
+    # ── Type DRG par cellule (pour le diagnostic de pureté) ──────────────────
+    drg_celltypes <- compute_drg_celltype(obj, drg_optim_signatures)
+
+    # ── Grille d'optimisation ────────────────────────────────────────────────
+    n_max_dims  <- ncol(h_norm)
+    resolutions <- c(0.1, 0.2, 0.3, 0.5, 0.8, 1.0, 1.5)
+    dims_list   <- list(
+      d10 = 1:min(10, n_max_dims),
+      d15 = 1:min(15, n_max_dims),
+      d20 = 1:min(20, n_max_dims),
+      d30 = 1:min(30, n_max_dims)
+    )
+    dims_list <- dims_list[!duplicated(sapply(dims_list, max))]
+
+    grid <- expand.grid(resolution = resolutions,
+                        dims_label = names(dims_list),
+                        stringsAsFactors = FALSE)
+    grid$silhouette <- NA_real_
+    grid$purity     <- NA_real_
+    grid$n_clusters <- NA_integer_
+
+    message("  Optimisation (", nrow(grid), " combinaisons)...")
+
+    for (i in seq_len(nrow(grid))) {
+      res  <- grid$resolution[i]
+      dims <- dims_list[[grid$dims_label[i]]]
+      tryCatch({
+        obj_tmp <- FindNeighbors(obj, reduction = "iNMF", dims = dims, verbose = FALSE)
+        obj_tmp <- FindClusters(obj_tmp, resolution = res, verbose = FALSE)
+        clusters_tmp       <- as.character(obj_tmp$seurat_clusters)
+        grid$n_clusters[i] <- length(unique(clusters_tmp))
+        grid$silhouette[i] <- round(compute_silhouette(
+          embeddings = obj_tmp[["iNMF"]]@cell.embeddings[, dims, drop = FALSE],
+          clusters   = clusters_tmp), 4)
+        grid$purity[i]     <- round(compute_purity(clusters_tmp, drg_celltypes) * 100, 2)
+      }, error = function(e) {
+        message("  [WARN] res=", res, " ", grid$dims_label[i], " : ", e$message)
+      })
+    }
+
+    metric_col <- params$optim_metric
+    best_idx   <- which.max(grid[[metric_col]])
+    if (length(best_idx) == 0) best_idx <- which.max(grid$silhouette)
+    best_res   <- grid$resolution[best_idx]
+    best_dims  <- dims_list[[grid$dims_label[best_idx]]]
+
+    message(sprintf("  Optimal (%s) : res=%.1f, dims=1:%d, sil=%.3f, purete=%.1f%% (%d clusters)",
+                    metric_col, best_res, max(best_dims),
+                    grid$silhouette[best_idx], grid$purity[best_idx],
+                    grid$n_clusters[best_idx]))
+
+    # ── Clustering + UMAP finaux ──────────────────────────────────────────────
+    obj <- FindNeighbors(obj, reduction = "iNMF", dims = best_dims, verbose = FALSE)
+    obj <- FindClusters(obj, resolution = best_res, verbose = FALSE)
+    obj <- RunUMAP(obj, reduction = "iNMF", dims = best_dims,
+                   umap.method = "uwot", metric = "cosine",
+                   seed.use = params$seed, verbose = FALSE)
+
+    obj@misc$best_res          <- best_res
+    obj@misc$best_dims         <- max(best_dims)
+    obj@misc$optim_metric      <- metric_col
+    obj@misc$optim_grid        <- grid
+    obj@misc$optim_dims_labels <- paste0("dims 1:", sapply(dims_list, max))
+    obj@misc$drg_celltypes     <- drg_celltypes
+
+    obj
+  }, error = function(e) {
+    message("[ERROR] Liger — ", grp, " : ", e$message)
+    NULL
+  })
+}
+```
+
+```{r}
+#| label: run-liger
+
+cache_path_liger <- file.path(params$cache_dir, "liger_list.rds")
+
+cache_has_optim <- FALSE
+if (file.exists(cache_path_liger)) {
+  liger_list <- readRDS(cache_path_liger)
+  cache_has_optim <- all(sapply(liger_list, function(obj) {
+    !is.null(obj) && !is.null(obj@misc$optim_grid) &&
+    all(c("silhouette", "purity") %in% colnames(obj@misc$optim_grid))
+  }))
+  if (!cache_has_optim) {
+    message("Cache d'intégration obsolète (grille incomplète) — recalcul.")
+    rm(liger_list)
+  }
+}
+
+if (!cache_has_optim) {
+  liger_list <- lapply(names(main_list), function(grp) {
+    message("\nLiger + optimisation clustering : ", grp)
+    obj_clean <- main_list[[grp]]
+    obj_clean[["RNA"]] <- JoinLayers(obj_clean[["RNA"]])
+    run_liger(obj_clean, grp)
+  }) |> setNames(names(main_list))
+  for (grp in names(liger_list)) {
+    if (is.null(liger_list[[grp]])) liger_list[[grp]] <- main_list[[grp]]
+  }
+  saveRDS(liger_list, cache_path_liger)
+  message("Cache Liger sauvegardé.")
+}
+```
+
+```{r}
+#| label: umap-plots
+#| results: asis
+#| fig-width: 15
+#| fig-height: 10
+
+for (grp in names(liger_list)) {
+  cat(paste0("\n\n## ", grp, "\n\n"))
+  obj <- liger_list[[grp]]
+  if (!is.null(obj) && "umap" %in% Reductions(obj)) {
+    plot_dimplots(obj, grp)
+  } else {
+    cat("::: {.callout-warning}\nIntégration Liger échouée.\n:::\n\n")
+  }
+}
+```
+
+:::
+
+---
+
+# Optimisation du clustering {#sec-optim-clustering}
+
+::: {.callout-note}
+**Deux lectures complémentaires** sont affichées pour chaque groupe :
+
+1. **Silhouette** (métrique de sélection par défaut) : qualité géométrique de la
+   partition dans l'espace iNMF. Plus elle est élevée, mieux les clusters sont séparés
+   et compacts. Non supervisée → pas de circularité avec l'annotation aval.
+2. **Pureté DRG** (diagnostic biologique) : pour chaque cluster, proportion du type DRG
+   dominant (parmi 11 signatures), moyennée et pondérée par la taille. Vérifie que la
+   partition géométrique a aussi un sens biologique.
+
+- **Heatmap** : couleur = valeur de la métrique. Texte = valeur + nb de clusters.
+  Case encadrée en rouge = optimum retenu (selon `params$optim_metric`).
+- **Courbe** : évolution selon la résolution. Losange rouge = optimum.
+:::
+
+::: {.panel-tabset}
+
+```{r}
+#| label: optim-plots
+#| results: asis
+#| fig-width: 13
+#| fig-height: 6
+
+plot_optim_metric <- function(grid, best_idx, dims_labels, grp,
+                              metric, metric_label, is_pct = FALSE) {
+  grid$.val <- grid[[metric]]
+  lab_fun <- function(v) if (is_pct) paste0(round(v, 1), "%") else round(v, 3)
+
+  p_heat <- ggplot(grid, aes(x = dims_label, y = factor(resolution), fill = .val)) +
+    geom_tile(colour = "white", linewidth = 0.5) +
+    geom_text(aes(label = paste0(
+      ifelse(is.na(.val), "NA", lab_fun(.val)),
+      "\n(", ifelse(is.na(n_clusters), "?", n_clusters), " cl.)"
+    )), size = 2.8, lineheight = 0.9) +
+    geom_tile(data = grid[best_idx, ], aes(x = dims_label, y = factor(resolution)),
+              fill = NA, colour = "#d6604d", linewidth = 1.5) +
+    scale_fill_gradientn(colours = c("#f7941d", "#ffffbf", "#1a9641"),
+                         name = metric_label, na.value = "grey90") +
+    scale_x_discrete(labels = dims_labels) +
+    theme_bw(base_size = 11) +
+    labs(x = "Dimensions iNMF", y = "Résolution",
+         title = paste0(grp, " — ", metric_label, " par résolution × dims"))
+
+  p_line <- ggplot(grid, aes(x = resolution, y = .val,
+                             colour = dims_label, group = dims_label)) +
+    geom_line(linewidth = 0.9, na.rm = TRUE) +
+    geom_point(size = 2.5, na.rm = TRUE) +
+    geom_point(data = grid[best_idx, ], shape = 23, size = 5,
+               fill = "#d6604d", colour = "black") +
+    scale_colour_brewer(palette = "Set1", labels = dims_labels, name = "Dimensions") +
+    scale_x_continuous(breaks = c(0.1, 0.2, 0.3, 0.5, 0.8, 1.0, 1.5)) +
+    theme_bw(base_size = 11) +
+    labs(x = "Résolution", y = metric_label,
+         title = paste0(grp, " — ", metric_label, " par résolution & dimensions"))
+
+  list(heat = p_heat, line = p_line)
+}
+
+for (grp in names(liger_list)) {
+  cat(paste0("\n\n## ", grp, "\n\n"))
+
+  obj         <- liger_list[[grp]]
+  grid        <- obj@misc$optim_grid
+  dims_labels <- obj@misc$optim_dims_labels
+  metric_col  <- obj@misc$optim_metric %||% "silhouette"
+
+  if (is.null(grid)) {
+    cat("::: {.callout-warning}\nGrille non disponible. Supprimez le cache et relancez.\n:::\n\n")
+    next
+  }
+
+  best_idx <- which.max(grid[[metric_col]])
+
+  cat(paste0(
+    "::: {.callout-tip}\n",
+    "**Paramètres retenus pour ", grp, "** : résolution = **", obj@misc$best_res,
+    "**, dimensions = **1:", obj@misc$best_dims, "** — métrique = *", metric_col, "*",
+    " — silhouette = **", round(grid$silhouette[best_idx], 3), "**",
+    ", pureté DRG = **", round(grid$purity[best_idx], 1), "%**",
+    " (**", grid$n_clusters[best_idx], "** clusters)\n",
+    ":::\n\n"
+  ))
+
+  cat("::: {.panel-tabset}\n\n")
+
+  cat("### Silhouette\n\n")
+  ps <- plot_optim_metric(grid, best_idx, dims_labels, grp,
+                          "silhouette", "Silhouette", is_pct = FALSE)
+  cat("\n\n"); print(ps$heat); cat("\n\n"); print(ps$line); cat("\n\n")
+
+  cat("### Pureté DRG (diagnostic)\n\n")
+  pp <- plot_optim_metric(grid, best_idx, dims_labels, grp,
+                          "purity", "Pureté DRG (%)", is_pct = TRUE)
+  cat("\n\n"); print(pp$heat); cat("\n\n"); print(pp$line); cat("\n\n")
+
+  cat(":::\n\n")
+}
+```
+
+:::
+
+---
+
+# Feature plots {#sec-features}
+
+```{r}
+#| label: define-markers
+
+gene_sets <- list(
+  "Gene set 1" = c("FXN","NGN1","NGN2","KI67","SOX10","ISL1"),
+  "Gene set 2" = c("TRKC","TRKA","TRKB","P2RX3","TRPV1","RET"),
+  "Gene set 3" = c("MPZ","MSX1","NEUROG2","NTRK1","NTRK2","NTRK3"),
+  "Gene set 4" = c("ERBB2","ERBB3","WNT")
+)
+
+vania_markers <- list(
+  "PAX6 / NEUROG program"          = c("PAX6","NEUROG1","NEUROG2","SHOX2"),
+  "Neuronal structural markers"     = c("MAP2","NEFM"),
+  "Glutamatergic marker"            = c("SLC17A6"),
+  "Sensory / adhesion markers"      = c("NTRK3","CDH13","FAM19A1"),
+  "NTRK1 / TAC1 population"        = c("NTRK1","TAC1"),
+  "CHRNA3"                          = c("CHRNA3"),
+  "Peptidergic / catecholaminergic" = c("CALCA","PRPH2","POU4F1"),
+  "PLXNC1 / TH"                    = c("PLXNC1","TH"),
+  "SST"                             = c("SST"),
+  "Mechanosensory / astroglial"     = c("PIEZO2","NTRK2","SLC1A3"),
+  "Developmental markers"           = c("SOSTDC1","MSX1"),
+  "ADAMTS1"                         = c("ADAMTS1"),
+  "Glial lineage markers"           = c("ERBB3","MPZ","RXRG")
+)
+
+tian_markers <- list(
+  "Neural crest cell"          = c("SOX2","TOP2A","PAX3"),
+  "Sensory neuron progenitor"  = c("PAX3","EYA2","HES6","RBFOX3","ELAVL3","STMN2","MAP2"),
+  "Sensory neurons"            = c("RBFOX3","ELAVL3","STMN2","MAP2","ISL1","AVIL"),
+  "Schwann cells precursor"    = c("SOX10","CDH19","CDH6"),
+  "Satellite glia cells"       = c("APOE","FABP7"),
+  "Fibroblast"                 = c("GJA1","COL2A1"),
+  "Endothelial cell"           = c("PECAM1"),
+  "uSN1"                       = c("SOX2","TOP2A","PAX3"),
+  "Proprioceptor"              = c("PAX3","EYA2","HES6","RBFOX3","ELAVL3","STMN2","MAP2"),
+  "Mechanoreceptor"            = c("RBFOX3","ELAVL3","STMN2","MAP2","ISL1","AVIL"),
+  "uSN2"                       = c("SOX10","CDH19","CDH6"),
+  "Nociceptor"                 = c("APOE","FABP7")
+)
+
+deepika_markers <- list(
+  "Nociceptors" = list(
+    "Peptidergic"     = c("NTRK1","CALCA","TAC1","SCN10A","SCN11A","NEFH","GAL","VIP"),
+    "Non-peptidergic" = c("MRGPRD","MRGPRE","GFRA2","P2RX3","CNGA3","RET","RUNX1"),
+    "Thermoreceptors" = c("TRPV1","TRPV2","TRPM8")
+  ),
+  "Mechanoreceptors" = list(
+    "Ab mechanoreceptors" = c("NEFH","NTRK2","MAFB","CALB2"),
+    "Ad mechanoreceptors" = c("NEFM","TH","SCN7A")
+  ),
+  "Proprioceptors" = list(
+    "Type I"  = c("NTRK3","PVALB","RUNX3","SPP1","CNTNAP2","CACNA1A","NEFH"),
+    "Type II" = c("NTRK2","ETV1","P2RX3","PIEZO2","RGS10","TIAM2","PDE1C")
+  ),
+  "LTMRs" = list(
+    "Ab LTMRs"    = c("NEFH","MRGPRB4","SOX10"),
+    "Ab-SA-LTMRs" = c("NEFH","MRGPRB4","NTRK3","PVALB","SPP1","P2RX3",
+                       "TH","CALB2","TAC1","SOX10","TRPC3","PIEZO2","TRPV4"),
+    "Ad LTMRs"    = c("NTRK3","SOX10","CDH9"),
+    "C LTMRs"     = c("TH","NPY2R","P2RX3")
+  ),
+  "Other sensory neurons" = list(
+    "Polymodal nociceptors" = c("NTRK1","SCN10A","MRGPRX1"),
+    "Cold-sensing neurons"  = c("TRPM8","CACNA1H","SLC17A6"),
+    "Warm-sensing neurons"  = c("TRPV1","TRPV3","NTRK1"),
+    "Itch-sensing neurons"  = c("NPPB","MRGPRA3","GPR83")
+  )
+)
+```
+
+## Meeting gene sets
+
+::: {.callout-note}
+Marqueurs de prolifération (KI67), neurogenèse (NGN1/2), glie (SOX10) et nociception
+(TRPV1, P2RX3, RET) — évaluent la maturité du protocole à Div40 et Div80.
+:::
+
+::: {.panel-tabset}
+
+```{r}
+#| label: feat-meeting
+#| results: asis
+#| fig-width: 20
+#| fig-height: 10
+
+for (grp in names(liger_list)) {
+  cat(paste0("\n\n### ", grp, "\n\n"))
+  cat("::: {.panel-tabset}\n\n")
+  obj <- liger_list[[grp]]
+  for (set in names(gene_sets)) {
+    cat(paste0("#### ", set, "\n\n"))
+    markers <- intersect(gene_sets[[set]], rownames(obj))
+    if (length(markers) > 0)
+      print(FeaturePlot(obj, features = markers, pt.size = 1.5))
+    cat("\n\n")
+  }
+  cat("\n\n:::\n\n")
+}
+```
+
+:::
+
+## Vania markers
+
+::: {.callout-note}
+Signatures (Vania et al.) : neurogenèse (PAX6, NEUROG), nociception peptidergique
+(NTRK1, TAC1, CALCA), glie (ERBB3, MPZ) et mécanosensation (PIEZO2).
+:::
+
+::: {.panel-tabset}
+
+```{r}
+#| label: feat-vania
+#| results: asis
+#| fig-width: 20
+#| fig-height: 15
+
+for (grp in names(liger_list)) {
+  cat(paste0("\n\n### ", grp, "\n\n"))
+  cat("::: {.panel-tabset}\n\n")
+  obj <- liger_list[[grp]]
+  for (i in seq_along(vania_markers)) {
+    cat(paste0("#### ", names(vania_markers)[i], "\n\n"))
+    genes_present <- intersect(vania_markers[[i]], rownames(obj))
+    if (length(genes_present) > 0)
+      print(FeaturePlot(obj, features = genes_present, ncol = 3))
+    if (length(genes_present) >= 2) {
+      score_name <- paste0("ModuleScore_Vania_", i)
+      obj <- AddModuleScore(obj, features = list(genes_present),
+                            name = score_name, seed = params$seed)
+      print(FeaturePlot(obj, features = paste0(score_name, "1")) +
+              ggtitle(paste0(names(vania_markers)[i], " module score")))
+    }
+    cat("\n\n")
+  }
+  all_genes <- unique(unlist(vania_markers))
+  all_genes <- all_genes[all_genes %in% rownames(obj)]
+  cat("#### All markers DotPlot\n\n")
+  print(DotPlot(obj, features = all_genes) +
+          RotatedAxis() + ggtitle(paste0(grp, " — Vania markers")))
+  liger_list[[grp]] <- obj
+  cat("\n\n:::\n\n")
+}
+```
+
+:::
+
+## Tian markers
+
+::: {.callout-note}
+Signatures (Tian et al.) sur DRG humains adultes : neurones sensoriels (RBFOX3, STMN2),
+Schwann (SOX10, MPZ), cellules satellites (APOE, FABP7), fibroblastes (COL2A1).
+:::
+
+::: {.panel-tabset}
+
+```{r}
+#| label: feat-tian
+#| results: asis
+#| fig-width: 20
+#| fig-height: 15
+
+for (grp in names(liger_list)) {
+  cat(paste0("\n\n### ", grp, "\n\n"))
+  cat("::: {.panel-tabset}\n\n")
+  obj <- liger_list[[grp]]
+  for (i in seq_along(tian_markers)) {
+    cat(paste0("#### ", names(tian_markers)[i], "\n\n"))
+    genes_present <- intersect(tian_markers[[i]], rownames(obj))
+    if (length(genes_present) > 0)
+      print(FeaturePlot(obj, features = genes_present, ncol = 3))
+    if (length(genes_present) >= 2) {
+      score_name <- paste0("ModuleScore_Tian_", i)
+      obj <- AddModuleScore(obj, features = list(genes_present),
+                            name = score_name, seed = params$seed)
+      print(FeaturePlot(obj, features = paste0(score_name, "1")) +
+              ggtitle(paste0(names(tian_markers)[i], " module score")))
+    }
+    cat("\n\n")
+  }
+  all_genes <- unique(unlist(tian_markers))
+  all_genes <- all_genes[all_genes %in% rownames(obj)]
+  cat("#### All markers DotPlot\n\n")
+  print(DotPlot(obj, features = all_genes) +
+          RotatedAxis() + ggtitle(paste0(grp, " — Tian markers")))
+  liger_list[[grp]] <- obj
+  cat("\n\n:::\n\n")
+}
+```
+
+:::
+
+## Deepika markers
+
+::: {.callout-note}
+Classification fine (Deepika et al.) : nocicepteurs peptidergiques (NTRK1, CALCA, TAC1)
+et non-peptidergiques (MRGPRD, P2RX3), propriocepteurs (NTRK3, PVALB),
+mécanorecepteurs (NEFH, MAFB), LTMRs fibres C (TH, NPY2R).
+:::
+
+::: {.panel-tabset}
+
+```{r}
+#| label: feat-deepika
+#| results: asis
+#| fig-width: 20
+#| fig-height: 15
+
+for (grp in names(liger_list)) {
+  cat(paste0("\n\n### ", grp, "\n\n"))
+  cat("::: {.panel-tabset}\n\n")
+  obj <- liger_list[[grp]]
+  for (cat_name in names(deepika_markers)) {
+    cat(paste0("#### ", cat_name, "\n\n"))
+    cat("::: {.panel-tabset}\n\n")
+    for (sub_name in names(deepika_markers[[cat_name]])) {
+      cat(paste0("##### ", sub_name, "\n\n"))
+      genes_present <- intersect(deepika_markers[[cat_name]][[sub_name]], rownames(obj))
+      if (length(genes_present) > 0)
+              cat("\n\n")
+        print(FeaturePlot(obj, features = genes_present, ncol = 3))
+              cat("\n\n")
+
+      if (length(genes_present) >= 2) {
+        score_name <- paste0("ModuleScore_",
+                             gsub(" ", "_", cat_name), "_",
+                             gsub(" ", "_", sub_name))
+        obj <- AddModuleScore(obj, features = list(genes_present),
+                              name = score_name, seed = params$seed)
+        
+              cat("\n\n")
+print(FeaturePlot(obj, features = paste0(score_name, "1")) +
+                ggtitle(paste0(sub_name, " module score")))
+        
+              cat("\n\n")
+
+      }
+    }
+    cat(":::\n\n")
+  }
+  all_genes <- unique(unlist(unlist(deepika_markers, recursive = FALSE)))
+  all_genes <- all_genes[all_genes %in% rownames(obj)]
+  cat("#### All markers DotPlot\n\n")
+  print(DotPlot(obj, features = all_genes) +
+          RotatedAxis() + ggtitle(paste0(grp, " — Deepika markers")))
+  liger_list[[grp]] <- obj
+  cat("\n\n:::\n\n")
+}
+```
+
+:::
+
+---
+
+# Annotation consensus {#sec-annotation}
+
+::: {.callout-note}
+**Stratégie consensus** : trois sources de vote par cellule —
+① **SingleR** (référence HumanPrimaryCellAtlas)
+② **ScType** (signatures DRG issues de la littérature)
+③ **Module scores** (signatures calculées dans la section Feature plots)
+
+Le label final est attribué si **>= 2 méthodes concordent** ; sinon `"Uncertain"`.
+:::
+
+```{r}
+#| label: drg-signatures
+
+drg_signatures <- list(
+  "Nociceptor_peptidergic"    = c("NTRK1","CALCA","TAC1","TRPV1","SCN10A","GAL","VIP"),
+  "Nociceptor_nonpeptidergic" = c("MRGPRD","P2RX3","GFRA2","RET","RUNX1","CNGA3","MRGPRE"),
+  "Proprioceptor"             = c("NTRK3","PVALB","RUNX3","SPP1","CNTNAP2","NEFH","ETV4"),
+  "Mechanoreceptor_Ab"        = c("NEFH","NTRK2","MAFB","CALB2","PIEZO2","KCNQ5"),
+  "LTMR_C"                    = c("TH","NPY2R","P2RX3","GINIP"),
+  "Thermoreceptor"            = c("TRPM8","TRPV3","TRPA1","CACNA1H"),
+  "Satellite_glia"            = c("APOE","FABP7","GLUL","SLC1A3","GJB6","PTGDS"),
+  "Schwann"                   = c("SOX10","MPZ","MBP","S100B","CDH19","PRX"),
+  "Fibroblast"                = c("COL1A1","DCN","GJA1","COL3A1","PDGFRA","LUM"),
+  "Endothelial"               = c("PECAM1","CLDN5","VWF","ERG","PLVAP"),
+  "Proliferating"             = c("TOP2A","MKI67","PCNA","CENPF","UBE2C")
+)
+
+pop_colors <- setNames(
+  colorRampPalette(RColorBrewer::brewer.pal(11, "Set3"))(length(drg_signatures)),
+  names(drg_signatures)
+)
+pop_colors_uncertain <- c(pop_colors, "Uncertain" = "grey70")
+```
+
+```{r}
+#| label: annotation-functions
+
+run_singler <- function(obj) {
+  ref  <- celldex::HumanPrimaryCellAtlasData()
+  sce  <- as.SingleCellExperiment(obj)
+  pred <- SingleR::SingleR(test = sce, ref = ref, labels = ref$label.main,
+                           de.method = "wilcox")
+  singler_map <- c(
+    "Neurons"              = "Nociceptor_peptidergic",
+    "Neuroepithelial_cell" = "Nociceptor_nonpeptidergic",
+    "Astrocyte"            = "Satellite_glia",
+    "Schwann_cells"        = "Schwann",
+    "Fibroblasts"          = "Fibroblast",
+    "Endothelial_cells"    = "Endothelial",
+    "T_cells"              = "Uncertain",
+    "B_cell"               = "Uncertain",
+    "NK_cell"              = "Uncertain",
+    "Monocyte"             = "Uncertain",
+    "DC"                   = "Uncertain"
+  )
+  mapped <- singler_map[pred$labels]
+  mapped[is.na(mapped)] <- "Uncertain"
+  names(mapped)     <- colnames(obj)
+  scores_max        <- apply(pred$scores, 1, max, na.rm = TRUE)
+  names(scores_max) <- colnames(obj)
+  pruned            <- pred$pruned.labels
+  names(pruned)     <- colnames(obj)
+  list(label = mapped, score = scores_max, pruned = pruned)
+}
+
+sctype_score_custom <- function(scRNAseqData, signatures) {
+  score_mat <- sapply(names(signatures), function(pop) {
+    genes <- intersect(signatures[[pop]], rownames(scRNAseqData))
+    if (length(genes) < 2) return(rep(0, ncol(scRNAseqData)))
+    sub_mat <- scRNAseqData[genes, , drop = FALSE]
+    Matrix::colMeans(sub_mat > 0) * Matrix::colMeans(sub_mat)
+  })
+  apply(score_mat, 1, function(x) {
+    if (max(x) == 0) return("Uncertain")
+    names(which.max(x))
+  })
+}
+
+run_sctype <- function(obj, signatures) {
+  expr_mat  <- Seurat::GetAssayData(obj, assay = "RNA", layer = "data")
+  labels    <- sctype_score_custom(expr_mat, signatures)
+  score_mat <- sapply(names(signatures), function(pop) {
+    genes <- intersect(signatures[[pop]], rownames(expr_mat))
+    if (length(genes) < 2) return(rep(0, ncol(expr_mat)))
+    Matrix::colMeans(expr_mat[genes, , drop = FALSE] > 0) *
+      Matrix::colMeans(expr_mat[genes, , drop = FALSE])
+  })
+  conf_score <- apply(score_mat, 1, function(x) {
+    sx <- sort(x, decreasing = TRUE)
+    if (sx[1] == 0) return(0)
+    (sx[1] - sx[2]) / (sx[1] + 1e-6)
+  })
+  list(label = labels, score = conf_score)
+}
+
+run_modulescore <- function(obj, signatures) {
+  score_cols <- paste0("score_", names(signatures), "1")
+  present    <- score_cols[score_cols %in% colnames(obj@meta.data)]
+  if (length(present) < 3) {
+    for (pop in names(signatures)) {
+      genes_ok <- intersect(signatures[[pop]], rownames(obj))
+      if (length(genes_ok) >= 2) {
+        obj <- Seurat::AddModuleScore(obj, features = list(genes_ok),
+                                      name = paste0("score_", pop), seed = params$seed)
+      }
+    }
+    present <- paste0("score_", names(signatures), "1")
+    present <- present[present %in% colnames(obj@meta.data)]
+  }
+  scores_df  <- obj@meta.data[, present, drop = FALSE]
+  labels     <- apply(scores_df, 1, function(x) {
+    best <- which.max(x)
+    gsub("^score_|1$", "", names(best))
+  })
+  conf_score <- apply(scores_df, 1, function(x) {
+    sx <- sort(x, decreasing = TRUE)
+    if (length(sx) < 2) return(0)
+    (sx[1] - sx[2]) / (abs(sx[1]) + abs(sx[2]) + 1e-6)
+  })
+  list(label = labels, score = conf_score, obj = obj)
+}
+
+compute_consensus <- function(singler_labels, sctype_labels, modscore_labels,
+                              min_votes = 2) {
+  vote_df <- data.frame(singler  = singler_labels,
+                        sctype   = sctype_labels,
+                        modscore = modscore_labels,
+                        stringsAsFactors = FALSE)
+  consensus <- apply(vote_df, 1, function(votes) {
+    votes_clean <- votes[votes != "Uncertain"]
+    if (length(votes_clean) == 0) return("Uncertain")
+    tbl  <- table(votes_clean)
+    best <- names(which.max(tbl))
+    if (max(tbl) >= min_votes) best else "Uncertain"
+  })
+  agreement <- apply(vote_df, 1, function(votes) {
+    votes_clean <- votes[votes != "Uncertain"]
+    if (length(votes_clean) == 0) return(0)
+    max(table(votes_clean)) / 3
+  })
+  data.frame(consensus_label     = consensus,
+             consensus_agreement = round(agreement, 3),
+             singler_vote        = vote_df$singler,
+             sctype_vote         = vote_df$sctype,
+             modscore_vote       = vote_df$modscore,
+             stringsAsFactors    = FALSE)
+}
+```
+
+```{r}
+#| label: run-annotation
+#| cache: false
+
+cache_path_annot <- file.path(params$cache_dir, "annotated_list.rds")
+cache_valid <- FALSE
+
+if (file.exists(cache_path_annot)) {
+  cached <- readRDS(cache_path_annot)
+  cache_valid <- all(sapply(cached, function(obj) {
+    "annot_consensus" %in% colnames(obj@meta.data) &&
+    !is.null(obj@misc$optim_grid) &&
+    all(c("silhouette", "purity") %in% colnames(obj@misc$optim_grid))
+  }))
+  if (cache_valid) {
+    liger_list <- cached
+  } else {
+    message("Cache annotation invalide — recalcul.")
+    rm(cached)
+  }
+}
+
+if (!cache_valid) {
+  for (grp in names(liger_list)) {
+    message("\n-- Annotation consensus : ", grp, " --")
+    obj <- liger_list[[grp]]
+    obj[["RNA"]] <- JoinLayers(obj[["RNA"]])
+
+    singler_res <- tryCatch(run_singler(obj), error = function(e) {
+      message("  [WARN] SingleR : ", e$message)
+      list(label = rep("Uncertain", ncol(obj)), score = rep(0, ncol(obj)),
+           pruned = rep(NA, ncol(obj)))
+    })
+    sctype_res <- tryCatch(run_sctype(obj, drg_signatures), error = function(e) {
+      message("  [WARN] ScType : ", e$message)
+      list(label = rep("Uncertain", ncol(obj)), score = rep(0, ncol(obj)))
+    })
+    ms_res <- tryCatch(run_modulescore(obj, drg_signatures), error = function(e) {
+      message("  [WARN] ModuleScore : ", e$message)
+      list(label = rep("Uncertain", ncol(obj)), score = rep(0, ncol(obj)), obj = obj)
+    })
+    obj <- ms_res$obj
+
+    n_cells <- ncol(obj)
+    stopifnot(length(singler_res$label) == n_cells,
+              length(sctype_res$label)  == n_cells,
+              length(ms_res$label)      == n_cells)
+
+    consensus_df <- compute_consensus(singler_res$label, sctype_res$label, ms_res$label)
+
+    obj$annot_singler   <- unname(singler_res$label)
+    obj$annot_sctype    <- unname(sctype_res$label)
+    obj$annot_modscore  <- unname(ms_res$label)
+    obj$annot_consensus <- unname(consensus_df$consensus_label)
+    obj$annot_agreement <- unname(consensus_df$consensus_agreement)
+    obj$conf_singler    <- unname(singler_res$score)
+    obj$conf_sctype     <- unname(sctype_res$score)
+
+    n_uncertain <- sum(obj$annot_consensus == "Uncertain")
+    message(sprintf("  -> %d cellules | %d Uncertain (%.1f%%) | accord moyen = %.2f",
+                    n_cells, n_uncertain, 100 * n_uncertain / n_cells,
+                    mean(obj$annot_agreement)))
+    liger_list[[grp]] <- obj
+  }
+  saveRDS(liger_list, cache_path_annot)
+  message("\nCache annotation sauvegardé.")
+}
+```
+
+## Graphiques d'annotation {#sec-annot-plots}
+
+::: {.callout-note}
+UMAPs basés sur le **clustering optimisé**. Un score d'accord faible (rouge) indique
+des cellules en transition ou des populations rares — particulièrement attendu dans FA.
+:::
+
+::: {.panel-tabset}
+
+```{r}
+#| label: annot-plots
+#| results: asis
+#| fig-width: 15
+#| fig-height: 10
+
+for (grp in names(liger_list)) {
+  obj <- liger_list[[grp]]
+  cat(paste0("\n\n### ", grp, "\n\n"))
+  cat("::: {.panel-tabset}\n\n")
+
+  cat("#### UMAP consensus\n\n")
+  p_cons <- Seurat::DimPlot(obj, group.by = "annot_consensus",
+                            label = TRUE, repel = TRUE, pt.size = 0.4,
+                            cols = pop_colors_uncertain) +
+    ggplot2::ggtitle(paste0(grp, " — Annotation consensus")) +
+    ggplot2::theme(legend.text = ggplot2::element_text(size = 8))
+  p_agree <- Seurat::FeaturePlot(obj, features = "annot_agreement",
+                                 pt.size = 0.4, order = TRUE) +
+    ggplot2::scale_colour_gradientn(colours = c("#d73027","#fee08b","#1a9850"),
+                                    limits = c(0, 1), name = "Accord\n(0-1)") +
+    ggplot2::ggtitle("Score d'accord inter-methodes")
+  print(p_cons | p_agree)
+
+  cat("\n\n#### Comparaison methodes\n\n")
+  p_singler  <- Seurat::DimPlot(obj, group.by = "annot_singler",
+                                label = TRUE, repel = TRUE, pt.size = 0.3,
+                                cols = pop_colors_uncertain) +
+    ggplot2::ggtitle("SingleR") + Seurat::NoLegend()
+  p_sctype   <- Seurat::DimPlot(obj, group.by = "annot_sctype",
+                                label = TRUE, repel = TRUE, pt.size = 0.3,
+                                cols = pop_colors_uncertain) +
+    ggplot2::ggtitle("ScType") + Seurat::NoLegend()
+  p_modscore <- Seurat::DimPlot(obj, group.by = "annot_modscore",
+                                label = TRUE, repel = TRUE, pt.size = 0.3,
+                                cols = pop_colors_uncertain) +
+    ggplot2::ggtitle("Module scores") + Seurat::NoLegend()
+  print(p_singler | p_sctype | p_modscore)
+
+  cat("\n\n#### Scores de confiance\n\n")
+  conf_df <- data.frame(
+    cell        = colnames(obj),
+    consensus   = obj$annot_consensus,
+    conf_singl  = obj$conf_singler,
+    conf_sctype = obj$conf_sctype,
+    agreement   = obj$annot_agreement
+  ) %>%
+    tidyr::pivot_longer(cols = c(conf_singl, conf_sctype, agreement),
+                        names_to = "method", values_to = "score") %>%
+    dplyr::mutate(method = dplyr::recode(method,
+      conf_singl = "SingleR", conf_sctype = "ScType", agreement = "Consensus"))
+  print(
+    ggplot2::ggplot(conf_df,
+                    ggplot2::aes(x = score, fill = consensus, colour = consensus)) +
+      ggplot2::geom_density(alpha = 0.3) +
+      ggplot2::facet_wrap(~ method, ncol = 3) +
+      ggplot2::scale_fill_manual(values   = pop_colors_uncertain) +
+      ggplot2::scale_colour_manual(values = pop_colors_uncertain) +
+      ggplot2::geom_vline(xintercept = 0.5, linetype = "dashed", colour = "grey40") +
+      ggplot2::theme_bw(base_size = 10) +
+      ggplot2::labs(title = paste0(grp, " — Distribution des scores de confiance"),
+                    x = "Score (0-1)", y = "Densite",
+                    fill = "Type cellulaire", colour = "Type cellulaire") +
+      ggplot2::theme(legend.text = ggplot2::element_text(size = 7))
+  )
+
+  cat("\n\n#### Concordance consensus x module scores\n\n")
+  concordance_df <- as.data.frame(
+    table(Consensus = obj$annot_consensus, ModScore = obj$annot_modscore)
+  ) %>%
+    dplyr::group_by(ModScore) %>%
+    dplyr::mutate(prop = Freq / sum(Freq)) %>%
+    dplyr::ungroup() %>%
+    dplyr::filter(Freq > 0)
+  print(
+    ggplot2::ggplot(concordance_df,
+                    ggplot2::aes(x = ModScore, y = Consensus,
+                                 fill = prop, size = Freq)) +
+      ggplot2::geom_point(shape = 21, colour = "white") +
+      ggplot2::scale_fill_gradientn(colours = c("#f7f7f7","#91bfdb","#4575b4"),
+                                    name = "Proportion", limits = c(0, 1)) +
+      ggplot2::scale_size_continuous(range = c(2, 14), name = "N cellules") +
+      ggplot2::theme_bw(base_size = 10) +
+      ggplot2::theme(
+        axis.text.x = ggplot2::element_text(angle = 45, hjust = 1, size = 8),
+        axis.text.y = ggplot2::element_text(size = 8),
+        panel.grid  = ggplot2::element_line(colour = "grey92")
+      ) +
+      ggplot2::labs(x = "Module scores", y = "Consensus",
+                    title = paste0(grp, " — Concordance consensus vs module scores"))
+  )
+
+  cat("\n\n#### DotPlot marqueurs\n\n")
+  types_present  <- unique(obj$annot_consensus)
+  types_present  <- types_present[types_present != "Uncertain"]
+  sig_genes_flat <- unique(unlist(drg_signatures[names(drg_signatures) %in% types_present]))
+  sig_genes_flat <- sig_genes_flat[sig_genes_flat %in% rownames(obj)]
+  Seurat::Idents(obj) <- obj$annot_consensus
+  if (length(sig_genes_flat) > 0 && length(types_present) > 1) {
+    
+      cat("\n\n")
+print(
+      Seurat::DotPlot(obj, features = sig_genes_flat,
+                      idents = types_present, dot.scale = 6) +
+        ggplot2::scale_colour_gradientn(colours = c("#d1e5f0","#92c5de","#2166ac"),
+                                        name = "Expr. moyenne") +
+        ggplot2::theme_bw(base_size = 9) +
+        ggplot2::theme(
+          axis.text.x = ggplot2::element_text(angle = 45, hjust = 1, size = 7),
+          axis.text.y = ggplot2::element_text(size = 8)
+        ) +
+        ggplot2::labs(title = paste0(grp, " — DotPlot marqueurs (consensus)"),
+                      x = NULL, y = NULL)
+    )
+  cat("\n\n")
+
+  } else {
+    cat("*Trop peu de types annotes pour le DotPlot.*\n\n")
+  }
+
+  cat("\n\n#### Heatmap annotation x cluster\n\n")
+  ct_heat <- table(Cluster = obj$seurat_clusters, Consensus = obj$annot_consensus)
+  ct_prop <- prop.table(ct_heat, margin = 1)
+  annot_present  <- colnames(ct_prop)
+  col_annotation <- data.frame(`Type cellulaire` = annot_present,
+                               row.names = annot_present, check.names = FALSE)
+  annot_colors <- list(`Type cellulaire` = pop_colors_uncertain[annot_present])
+  
+  cat("\n\n")
+  
+  pheatmap::pheatmap(
+    ct_prop,
+    annotation_col    = col_annotation,
+    annotation_colors = annot_colors,
+    color             = colorRampPalette(c("#f7fbff","#2171b5","#08306b"))(100),
+    display_numbers   = TRUE, number_format = "%.2f",
+    fontsize_number = 7, fontsize_row = 8, fontsize_col = 8,
+    angle_col = 45, clustering_method = "ward.D2", border_color = "white",
+    main = paste0(grp, " — Proportion type cellulaire par cluster")
+  )
+  
+  cat("\n\n")
+
+  cat("\n\n#### Tableau recap\n\n")
+  recap_tbl <- obj@meta.data %>%
+    dplyr::group_by(annot_consensus) %>%
+    dplyr::summarise(
+      n_cells        = dplyr::n(),
+      pct            = round(100 * dplyr::n() / ncol(obj), 1),
+      mean_agreement = round(mean(annot_agreement), 3),
+      .groups        = "drop"
+    ) %>%
+    dplyr::arrange(dplyr::desc(n_cells))
+  print(DT::datatable(recap_tbl,
+                      options = list(scrollX = TRUE, pageLength = 15),
+                      rownames = FALSE,
+                      caption  = paste0(grp, " — Recapitulatif annotation consensus")))
+
+  cat("\n\n:::\n\n")
+  liger_list[[grp]] <- obj
+}
+```
+
+:::
+
+## Export annotations {#sec-annot-export}
+
+```{r}
+#| label: export-annotations
+
+annot_export <- lapply(names(liger_list), function(grp) {
+  obj <- liger_list[[grp]]
+  obj@meta.data %>%
+    dplyr::select(sample, condition, time, sex, seurat_clusters,
+                  annot_singler, annot_sctype, annot_modscore,
+                  annot_consensus, annot_agreement, conf_singler, conf_sctype) %>%
+    tibble::rownames_to_column("cell_barcode") %>%
+    dplyr::mutate(group     = grp,
+                  best_res  = obj@misc$best_res,
+                  best_dims = obj@misc$best_dims)
+}) %>% dplyr::bind_rows()
+
+writexl::write_xlsx(list(all_annotations = annot_export),
+                    "Consensus_annotations_byDivision.xlsx")
+
+cat("Export : Consensus_annotations_byDivision.xlsx\n\n")
+
+DT::datatable(
+  annot_export %>%
+    dplyr::group_by(group, annot_consensus) %>%
+    dplyr::summarise(n_cells        = dplyr::n(),
+                     mean_agreement = round(mean(annot_agreement), 3),
+                     .groups        = "drop"),
+  options = list(scrollX = TRUE, pageLength = 20),
+  caption = "Resume annotation consensus — tous groupes"
+)
+```
+
+---
+
+# Proportions par cluster {#sec-proportions}
+
+::: {.callout-note}
+La composition en clusters par échantillon permet de détecter des différences de
+représentation cellulaire entre Ctrl et FA, ou entre Div40 et Div80.
+:::
+
+::: {.panel-tabset}
+
+```{r}
+#| label: proportions
+#| results: asis
+#| fig-height: 6
+
+for (grp in names(liger_list)) {
+  cat(paste0("\n\n## ", grp, "\n\n"))
+  obj        <- liger_list[[grp]]
+  n_clust    <- length(levels(obj$seurat_clusters))
+  clust_cols <- setNames(colorRampPalette(cluster_palette)(n_clust),
+                         levels(obj$seurat_clusters))
+  prop_df <- obj@meta.data |>
+    group_by(sample, seurat_clusters) |>
+    summarise(n = n(), .groups = "drop") |>
+    group_by(sample) |>
+    mutate(prop = n / sum(n))
+  print(
+    ggplot(prop_df, aes(x = sample, y = prop, fill = seurat_clusters)) +
+      geom_bar(stat = "identity") +
+      scale_fill_manual(values = clust_cols) +
+      labs(title = paste0(grp, " — cluster proportions per sample"),
+           x = "Sample", y = "Proportion", fill = "Cluster") +
+      theme_classic() +
+      theme(axis.text.x = element_text(angle = 45, hjust = 1))
+  )
+}
+```
+
+:::
+
+---
+
+# Pureté & composition par cluster {#sec-purity}
+
+::: {.callout-note}
+- **Composition** : proportion de chaque type dans chaque cluster.
+- **Pureté** : fraction de la population majoritaire — idéalement > 80%.
+- **Annotation majoritaire** : UMAP coloré par type dominant.
+:::
+
+::: {.panel-tabset}
+
+```{r}
+#| label: cluster-purity-composition
+#| results: asis
+#| fig-width: 14
+#| fig-height: 7
+
+for (grp in names(liger_list)) {
+
+  cat(paste0("\n\n## ", grp, "\n\n"))
+  cat("::: {.panel-tabset}\n\n")
+
+  obj           <- liger_list[[grp]]
+  clusters_vec  <- as.character(obj$seurat_clusters)
+  celltypes_vec <- as.character(obj$annot_consensus)
+  ct_table      <- table(clusters_vec, celltypes_vec)
+
+  cat("### Composition des clusters\n\n")
+  ct_per_cluster <- obj@meta.data %>%
+    group_by(seurat_clusters, annot_consensus) %>%
+    summarise(n = n(), .groups = "drop") %>%
+    group_by(seurat_clusters) %>%
+    mutate(prop = n / sum(n)) %>%
+    arrange(seurat_clusters, desc(prop))
+  print(
+    ggplot(ct_per_cluster,
+           aes(x = seurat_clusters, y = prop, fill = annot_consensus)) +
+      geom_bar(stat = "identity") +
+      scale_fill_manual(values = pop_colors_uncertain) +
+      theme_bw(base_size = 10) +
+      theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+      labs(x = "Cluster Seurat", y = "Proportion", fill = "Cell type",
+           title = paste0(grp, " — Composition des clusters"))
+  )
+
+  cat("\n\n### Annotation des clusters\n\n")
+  majority_celltype <- apply(ct_table, 1,
+                             function(x) colnames(ct_table)[which.max(x)])
+  cluster_annotation <- data.frame(
+    seurat_clusters   = names(majority_celltype),
+    majority_celltype = unname(majority_celltype),
+    stringsAsFactors  = FALSE
+  )
+  cluster_annotation$label <- paste0(cluster_annotation$seurat_clusters,
+                                      " (", cluster_annotation$majority_celltype, ")")
+  total_cells <- as.data.frame(table(clusters_vec))
+  colnames(total_cells) <- c("seurat_clusters", "total_cells")
+  n_majority <- apply(ct_table, 1, max)
+  cluster_annotation$n           <- n_majority[cluster_annotation$seurat_clusters]
+  cluster_annotation$total_cells <- total_cells$total_cells[
+    match(cluster_annotation$seurat_clusters, total_cells$seurat_clusters)]
+  cluster_annotation$pct_majority <- round(
+    100 * cluster_annotation$n / cluster_annotation$total_cells, 1)
+  cluster_colors <- setNames(
+    pop_colors_uncertain[cluster_annotation$majority_celltype],
+    cluster_annotation$seurat_clusters
+  )
+  print(
+    DimPlot(obj, group.by = "seurat_clusters",
+            label = TRUE, pt.size = 0.3, repel = TRUE) +
+      scale_color_manual(values = cluster_colors,
+                         labels = setNames(cluster_annotation$label,
+                                           cluster_annotation$seurat_clusters)) +
+      ggtitle(paste0(grp, " — Clusters annotes (res=", obj@misc$best_res,
+                     ", dims 1:", obj@misc$best_dims, ")")) +
+      theme(legend.text = element_text(size = 8))
+  )
+  print(
+    DT::datatable(
+      cluster_annotation[, c("seurat_clusters","majority_celltype",
+                             "n","total_cells","pct_majority")],
+      options = list(scrollX = TRUE, pageLength = 20), rownames = FALSE,
+      caption = paste0(grp, " — Type majoritaire par cluster")
+    )
+  )
+
+  cat("\n\n### Purete par cluster\n\n")
+  purity_per_cluster <- data.frame(
+    seurat_clusters = rownames(ct_table),
+    n_total         = rowSums(ct_table),
+    n_majority      = apply(ct_table, 1, max)
+  ) %>%
+    mutate(
+      purity = round(100 * n_majority / n_total, 1),
+      seurat_clusters = factor(seurat_clusters,
+                               levels = as.character(sort(as.numeric(seurat_clusters))))
+    )
+  print(
+    ggplot(purity_per_cluster, aes(x = seurat_clusters, y = purity, fill = purity)) +
+      geom_bar(stat = "identity", width = 0.7) +
+      geom_text(aes(label = paste0(purity, "%")), vjust = -0.4, size = 3.2) +
+      scale_fill_gradient(low = "#f7941d", high = "#1a9641", name = "Purete (%)") +
+      scale_y_continuous(limits = c(0, 110), breaks = seq(0, 100, 20)) +
+      theme_bw(base_size = 11) +
+      labs(x = "Cluster Seurat", y = "Purete (%)",
+           title = paste0(grp, " — Purete par cluster")) +
+      theme(axis.text.x = element_text(angle = 45, hjust = 1))
+  )
+
+  cat("\n\n### Composition & purete\n\n")
+  composition_df <- as.data.frame(ct_table)
+  colnames(composition_df) <- c("seurat_clusters", "annot_consensus", "Freq")
+  composition_df <- composition_df %>%
+    group_by(seurat_clusters) %>%
+    mutate(
+      purity          = round(100 * Freq / sum(Freq), 1),
+      n_total         = sum(Freq),
+      rank_in_cluster = rank(-Freq, ties.method = "first")
+    ) %>%
+    ungroup() %>%
+    mutate(seurat_clusters = factor(seurat_clusters,
+                                    levels = as.character(sort(as.numeric(
+                                      unique(seurat_clusters))))))
+  top1_labels <- composition_df %>%
+    filter(rank_in_cluster == 1) %>%
+    mutate(label = paste0(annot_consensus, "\n", purity, "%"))
+  top2_labels <- composition_df %>%
+    filter(rank_in_cluster == 2) %>%
+    mutate(label = paste0(annot_consensus, " (", purity, "%)"))
+  print(
+    ggplot(composition_df,
+           aes(x = seurat_clusters, y = purity, fill = annot_consensus)) +
+      geom_bar(stat = "identity",
+               position = position_stack(reverse = TRUE), width = 0.7) +
+      geom_text(data = top1_labels,
+                aes(x = seurat_clusters, y = 103, label = label),
+                size = 2.8, vjust = 0, lineheight = 0.85, inherit.aes = FALSE) +
+      geom_text(data = top2_labels,
+                aes(x = seurat_clusters, y = purity / 2, label = label),
+                size = 2.4, fontface = "italic", color = "white",
+                position = position_stack(vjust = 0, reverse = TRUE),
+                inherit.aes = FALSE) +
+      scale_fill_manual(values = pop_colors_uncertain) +
+      scale_y_continuous(limits = c(0, 130), breaks = seq(0, 100, 20),
+                         labels = paste0(seq(0, 100, 20), "%")) +
+      theme_bw(base_size = 11) +
+      labs(x = "Cluster Seurat", y = "Composition (%)", fill = "Cell type",
+           title = paste0(grp, " — Composition & purete par cluster")) +
+      theme(axis.text.x = element_text(angle = 45, hjust = 1),
+            legend.text = element_text(size  = 8))
+  )
+
+  cat("\n\n:::\n\n")
+}
+```
+
+:::
+
+---
+
+# Cycle cellulaire {#sec-cellcycle}
+
+::: {.callout-note}
+Le cycle cellulaire est un facteur de variation majeur dans les cultures contenant des
+progéniteurs en prolifération. On score chaque cellule (phases **S** / **G2M** / **G1**)
+avec les gènes de référence de Tirosh et al. (`cc.genes.updated.2019`). Cela permet de
+vérifier que les clusters « Proliferating » correspondent bien à des cellules cyclantes,
+et que les neurones post-mitotiques sont majoritairement en G1 — un indicateur de
+maturation attendu de Div40 vers Div80.
+:::
+
+::: {.panel-tabset}
+
+```{r}
+#| label: cell-cycle
+#| results: asis
+#| fig-width: 15
+#| fig-height: 6
+
+phase_cols <- c("G1" = "#4575b4", "S" = "#fdae61", "G2M" = "#d73027")
+
+for (grp in names(liger_list)) {
+  cat(paste0("\n\n## ", grp, "\n\n"))
+  cat("::: {.panel-tabset}\n\n")
+  obj <- liger_list[[grp]]
+  obj[["RNA"]] <- JoinLayers(obj[["RNA"]])
+
+  obj <- tryCatch(
+    CellCycleScoring(obj,
+                     s.features   = cc.genes.updated.2019$s.genes,
+                     g2m.features = cc.genes.updated.2019$g2m.genes,
+                     set.ident    = FALSE),
+    error = function(e) { message("  [WARN] CellCycleScoring : ", e$message); obj }
+  )
+
+  if ("Phase" %in% colnames(obj@meta.data)) {
+    cat("### UMAP par phase\n\n")
+    print(
+      DimPlot(obj, group.by = "Phase", cols = phase_cols, pt.size = 0.4) +
+        ggtitle(paste0(grp, " — Phase du cycle cellulaire"))
+    )
+
+    cat("\n\n### Scores S / G2M\n\n")
+    print(FeaturePlot(obj, features = c("S.Score", "G2M.Score"),
+                      order = TRUE, pt.size = 0.4))
+
+    cat("\n\n### Phase par cluster\n\n")
+    phase_df <- obj@meta.data %>%
+      dplyr::count(seurat_clusters, Phase) %>%
+      dplyr::group_by(seurat_clusters) %>%
+      dplyr::mutate(prop = n / sum(n)) %>%
+      dplyr::ungroup()
+    print(
+      ggplot(phase_df, aes(x = seurat_clusters, y = prop, fill = Phase)) +
+        geom_col(width = 0.8) +
+        scale_fill_manual(values = phase_cols) +
+        theme_bw(base_size = 11) +
+        theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+        labs(x = "Cluster Seurat", y = "Proportion", fill = "Phase",
+             title = paste0(grp, " — Composition du cycle par cluster"))
+    )
+  } else {
+    cat("::: {.callout-warning}\nScore du cycle cellulaire indisponible.\n:::\n\n")
+  }
+
+  liger_list[[grp]] <- obj
+  cat("\n\n:::\n\n")
+}
+```
+
+:::
+
+---
+
+# Trajectoire de différenciation — pseudotemps {#sec-pseudotime}
+
+::: {.callout-note}
+La différenciation iPSC → neurone sensoriel est un **continuum** : progéniteurs de crête
+neurale → précurseurs neuronaux → neurones sensoriels matures. Un clustering discret
+masque cette continuité. **Slingshot** reconstruit des lignées et un **pseudotemps** sur
+l'UMAP intégré, en partant du compartiment le plus progéniteur (identifié via les scores
+de prolifération / progéniteur). On compare ensuite la distribution du pseudotemps entre
+clusters et types annotés — une lecture quantitative de la maturation à Div40 vs Div80.
+:::
+
+::: {.panel-tabset}
+
+```{r}
+#| label: pseudotime
+#| results: asis
+#| fig-width: 15
+#| fig-height: 6
+
+cache_path_pt <- file.path(params$cache_dir, "pseudotime_list.rds")
+
+if (!HAS_SLINGSHOT) {
+  cat("::: {.callout-warning}\n",
+      "Le paquet **slingshot** n'est pas installé — section ignorée.\n",
+      "Installez-le via `BiocManager::install(\"slingshot\")`.\n:::\n\n", sep = "")
+} else {
+
+  pick_start_cluster <- function(obj) {
+    # Cluster le plus enrichi en signature progéniteur / prolifération.
+    md <- obj@meta.data
+    prog_cols <- intersect(
+      c("score_Proliferating1", "ModuleScore_Proliferating1"),
+      colnames(md))
+    if (length(prog_cols) == 0) {
+      genes <- intersect(c("MKI67","TOP2A","PCNA","SOX2","PAX3"), rownames(obj))
+      if (length(genes) >= 2) {
+        expr <- Matrix::colMeans(GetAssayData(obj, layer = "data")[genes, , drop = FALSE])
+        md$.prog <- expr
+        prog_cols <- ".prog"
+      } else return(NULL)
+    }
+    cl_means <- tapply(md[[prog_cols[1]]], obj$seurat_clusters, mean)
+    names(which.max(cl_means))
+  }
+
+  if (file.exists(cache_path_pt)) {
+    pt_list <- readRDS(cache_path_pt)
+  } else {
+    pt_list <- lapply(names(liger_list), function(grp) {
+      message("Slingshot : ", grp)
+      obj <- liger_list[[grp]]
+      tryCatch({
+        sce <- as.SingleCellExperiment(obj)
+        SingleCellExperiment::reducedDims(sce)$UMAP <- Embeddings(obj, "umap")
+        start_clus <- pick_start_cluster(obj)
+        sce <- slingshot::slingshot(sce, clusterLabels = obj$seurat_clusters,
+                                    reducedDim = "UMAP", start.clus = start_clus)
+        pt_mat <- slingshot::slingPseudotime(sce)
+        pt_avg <- rowMeans(pt_mat, na.rm = TRUE)
+        curves <- tryCatch(
+          slingshot::slingCurves(sce, as.df = TRUE),
+          error = function(e) NULL)
+        list(pt = pt_avg, curves = curves, start = start_clus)
+      }, error = function(e) {
+        message("  [ERROR] Slingshot ", grp, " : ", e$message); NULL
+      })
+    }) |> setNames(names(liger_list))
+    saveRDS(pt_list, cache_path_pt)
+  }
+
+  for (grp in names(liger_list)) {
+    cat(paste0("\n\n## ", grp, "\n\n"))
+    obj <- liger_list[[grp]]
+    res <- pt_list[[grp]]
+
+    if (is.null(res)) {
+      cat("::: {.callout-warning}\nTrajectoire non calculée pour ce groupe.\n:::\n\n")
+      next
+    }
+
+    cat("::: {.panel-tabset}\n\n")
+    obj$pseudotime <- res$pt[colnames(obj)]
+
+    cat(paste0("Cluster de départ retenu : **", res$start, "**.\n\n"))
+
+    cat("### Pseudotemps sur l'UMAP\n\n")
+    umap_df <- as.data.frame(Embeddings(obj, "umap"))
+    colnames(umap_df) <- c("UMAP_1", "UMAP_2")
+    umap_df$pseudotime <- obj$pseudotime
+    p_pt <- ggplot(umap_df, aes(UMAP_1, UMAP_2, colour = pseudotime)) +
+      geom_point(size = 0.5) +
+      scale_colour_viridis_c(option = "C", na.value = "grey85", name = "Pseudotemps") +
+      theme_classic(base_size = 12) +
+      ggtitle(paste0(grp, " — Pseudotemps (Slingshot)"))
+    if (!is.null(res$curves)) {
+      cur <- res$curves
+      cn  <- intersect(c("UMAP_1","UMAP_2"), colnames(cur))
+      if (length(cn) == 2 && "Lineage" %in% colnames(cur)) {
+        p_pt <- p_pt +
+          geom_path(data = cur,
+                    aes(x = .data[[cn[1]]], y = .data[[cn[2]]], group = Lineage),
+                    colour = "black", linewidth = 0.8, inherit.aes = FALSE)
+      }
+    }
+    print(p_pt)
+
+    cat("\n\n### Pseudotemps par type cellulaire\n\n")
+    pt_ct <- data.frame(pseudotime = obj$pseudotime,
+                        celltype   = obj$annot_consensus) %>%
+      dplyr::filter(is.finite(pseudotime))
+    print(
+      ggplot(pt_ct, aes(x = reorder(celltype, pseudotime, median),
+                        y = pseudotime, fill = celltype)) +
+        geom_violin(scale = "width", alpha = 0.85) +
+        geom_boxplot(width = 0.1, outlier.size = 0.3, fill = "white", alpha = 0.6) +
+        scale_fill_manual(values = pop_colors_uncertain) +
+        theme_bw(base_size = 11) +
+        theme(axis.text.x = element_text(angle = 45, hjust = 1),
+              legend.position = "none") +
+        labs(x = "Type cellulaire (consensus)", y = "Pseudotemps",
+             title = paste0(grp, " — Distribution du pseudotemps par type"))
+    )
+
+    cat("\n\n### Pseudotemps par cluster\n\n")
+    pt_cl <- data.frame(pseudotime = obj$pseudotime,
+                        cluster    = obj$seurat_clusters) %>%
+      dplyr::filter(is.finite(pseudotime))
+    print(
+      ggplot(pt_cl, aes(x = cluster, y = pseudotime, fill = cluster)) +
+        geom_boxplot(outlier.size = 0.3) +
+        scale_fill_manual(values = make_cols(obj)) +
+        theme_bw(base_size = 11) +
+        theme(axis.text.x = element_text(angle = 45, hjust = 1),
+              legend.position = "none") +
+        labs(x = "Cluster Seurat", y = "Pseudotemps",
+             title = paste0(grp, " — Pseudotemps par cluster"))
+    )
+
+    liger_list[[grp]] <- obj
+    cat("\n\n:::\n\n")
+  }
+}
+```
+
+:::
+
+---
+
+# Signature pathologique FA — axe FXN & stress {#sec-fa-biology}
+
+::: {.callout-note}
+Friedreich's Ataxia résulte d'une **répression du gène FXN** (frataxine), protéine
+mitochondriale impliquée dans la biogenèse des centres fer-soufre. La conséquence
+attendue est une **dysfonction mitochondriale** et un **stress oxydatif** accrus. On
+compare donc, à chaque temps de différenciation, **Ctrl vs FA** sur : l'expression de
+*FXN*, et trois module scores — `FXN_pathway`, `Mito_stress`, `Oxidative_stress`
+(définis dans la section intégration).
+:::
+
+```{r}
+#| label: fa-scores
+
+fa_signatures <- mes_markers[c("FXN_pathway", "Mito_stress", "Oxidative_stress")]
+
+# Calcul des module scores + expression FXN, puis assemblage d'une table cellule-niveau
+# regroupant tous les groupes (la comparaison Ctrl vs FA est inter-groupes, par temps).
+fa_meta_list <- lapply(names(liger_list), function(grp) {
+  obj <- liger_list[[grp]]
+  obj[["RNA"]] <- JoinLayers(obj[["RNA"]])
+  for (sig in names(fa_signatures)) {
+    genes_ok <- intersect(fa_signatures[[sig]], rownames(obj))
+    if (length(genes_ok) >= 2) {
+      obj <- AddModuleScore(obj, features = list(genes_ok),
+                            name = paste0("FA_", sig), seed = params$seed)
+    }
+  }
+  fxn_expr <- if ("FXN" %in% rownames(obj))
+    as.numeric(GetAssayData(obj, layer = "data")["FXN", ]) else NA_real_
+  md <- obj@meta.data
+  data.frame(
+    cell             = colnames(obj),
+    group            = grp,
+    sample           = md$sample,
+    condition        = md$condition,
+    time             = md$time,
+    sex              = md$sex,
+    annot_consensus  = md$annot_consensus,
+    FXN              = fxn_expr,
+    FXN_pathway      = if ("FA_FXN_pathway1"      %in% colnames(md)) md$FA_FXN_pathway1      else NA_real_,
+    Mito_stress      = if ("FA_Mito_stress1"      %in% colnames(md)) md$FA_Mito_stress1      else NA_real_,
+    Oxidative_stress = if ("FA_Oxidative_stress1" %in% colnames(md)) md$FA_Oxidative_stress1 else NA_real_,
+    stringsAsFactors = FALSE
+  )
+})
+fa_meta <- dplyr::bind_rows(fa_meta_list)
+cond_cols <- c("Ctrl" = "#1F77B4", "FA" = "#FF7F0E")
+```
+
+::: {.panel-tabset}
+
+## FXN — expression
+
+```{r}
+#| label: fa-fxn
+#| fig-width: 14
+#| fig-height: 6
+
+if (all(is.na(fa_meta$FXN))) {
+  cat("::: {.callout-warning}\nGène *FXN* absent de la matrice — comparaison impossible.\n:::\n\n")
+} else {
+  fxn_df <- fa_meta %>% dplyr::filter(!is.na(FXN))
+  ggplot(fxn_df, aes(x = condition, y = FXN, fill = condition)) +
+    geom_violin(scale = "width", alpha = 0.85) +
+    geom_boxplot(width = 0.12, outlier.size = 0.2, fill = "white", alpha = 0.6) +
+    scale_fill_manual(values = cond_cols) +
+    facet_wrap(~time) +
+    theme_bw(base_size = 12) +
+    labs(x = NULL, y = "FXN (expression log-normalisée)", fill = "Condition",
+         title = "Expression de FXN — Ctrl vs FA par temps de différenciation")
+}
+```
+
+```{r}
+#| label: fa-fxn-bysample
+#| fig-width: 14
+#| fig-height: 5
+
+if (!all(is.na(fa_meta$FXN))) {
+  fxn_sample <- fa_meta %>%
+    dplyr::filter(!is.na(FXN)) %>%
+    dplyr::group_by(sample, condition, time) %>%
+    dplyr::summarise(mean_FXN = mean(FXN),
+                     pct_pos  = 100 * mean(FXN > 0), .groups = "drop")
+  ggplot(fxn_sample, aes(x = reorder(sample, mean_FXN), y = mean_FXN, fill = condition)) +
+    geom_col(width = 0.7) +
+    geom_text(aes(label = sprintf("%.0f%%+", pct_pos)), vjust = -0.3, size = 3) +
+    scale_fill_manual(values = cond_cols) +
+    facet_wrap(~time, scales = "free_x") +
+    theme_bw(base_size = 11) +
+    theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+    labs(x = NULL, y = "FXN moyen / échantillon",
+         title = "FXN moyen par échantillon (étiquette = % cellules FXN+)",
+         fill = "Condition")
+}
+```
+
+## Stress mitochondrial & oxydatif
+
+```{r}
+#| label: fa-stress
+#| fig-width: 15
+#| fig-height: 6
+
+stress_long <- fa_meta %>%
+  dplyr::select(condition, time, FXN_pathway, Mito_stress, Oxidative_stress) %>%
+  tidyr::pivot_longer(cols = c(FXN_pathway, Mito_stress, Oxidative_stress),
+                      names_to = "signature", values_to = "score") %>%
+  dplyr::filter(!is.na(score))
+
+if (nrow(stress_long) == 0) {
+  cat("::: {.callout-warning}\nModule scores indisponibles.\n:::\n\n")
+} else {
+  ggplot(stress_long, aes(x = time, y = score, fill = condition)) +
+    geom_violin(scale = "width", alpha = 0.8, position = position_dodge(0.9)) +
+    geom_boxplot(width = 0.1, outlier.size = 0.2,
+                 position = position_dodge(0.9), fill = "white", alpha = 0.5) +
+    scale_fill_manual(values = cond_cols) +
+    facet_wrap(~signature, scales = "free_y") +
+    theme_bw(base_size = 11) +
+    labs(x = NULL, y = "Module score", fill = "Condition",
+         title = "Signatures FXN / stress — Ctrl vs FA par temps")
+}
+```
+
+```{r}
+#| label: fa-stress-summary
+
+if (nrow(stress_long) > 0) {
+  stress_summary <- stress_long %>%
+    dplyr::group_by(time, signature, condition) %>%
+    dplyr::summarise(mean_score = round(mean(score), 4),
+                     median     = round(median(score), 4),
+                     n          = dplyr::n(), .groups = "drop") %>%
+    tidyr::pivot_wider(names_from = condition,
+                       values_from = c(mean_score, median, n)) %>%
+    dplyr::mutate(delta_mean = round(mean_score_FA - mean_score_Ctrl, 4))
+  DT::datatable(stress_summary,
+                options = list(scrollX = TRUE, pageLength = 12),
+                caption = "Résumé des scores de stress — Δ(FA − Ctrl) par temps")
+}
+```
+
+## Stress par type cellulaire
+
+```{r}
+#| label: fa-stress-celltype
+#| fig-width: 16
+#| fig-height: 7
+
+if (nrow(stress_long) > 0) {
+  ct_stress <- fa_meta %>%
+    dplyr::filter(annot_consensus != "Uncertain") %>%
+    dplyr::select(condition, time, annot_consensus,
+                  FXN_pathway, Mito_stress, Oxidative_stress) %>%
+    tidyr::pivot_longer(cols = c(FXN_pathway, Mito_stress, Oxidative_stress),
+                        names_to = "signature", values_to = "score") %>%
+    dplyr::filter(!is.na(score)) %>%
+    dplyr::group_by(time, signature, annot_consensus, condition) %>%
+    dplyr::summarise(mean_score = mean(score), .groups = "drop")
+  print(
+    ggplot(ct_stress, aes(x = annot_consensus, y = mean_score, fill = condition)) +
+      geom_col(position = position_dodge(0.8), width = 0.75) +
+      scale_fill_manual(values = cond_cols) +
+      facet_grid(signature ~ time, scales = "free") +
+      theme_bw(base_size = 10) +
+      theme(axis.text.x = element_text(angle = 45, hjust = 1, size = 7)) +
+      labs(x = NULL, y = "Score moyen", fill = "Condition",
+           title = "Signatures FA par type cellulaire, temps et condition")
+  )
+}
+```
+
+:::
+
+---
+
+# Abondance différentielle — Ctrl vs FA {#sec-diff-abundance}
+
+::: {.callout-note}
+La composition cellulaire peut être altérée par la pathologie : un retard de maturation
+FA pourrait par exemple sur-représenter les progéniteurs et sous-représenter les
+neurones matures. On calcule la **proportion de chaque type cellulaire par échantillon**
+(unité de réplication), puis on compare **Ctrl vs FA** à chaque temps. Chaque point est
+un échantillon ; les barres représentent la moyenne par condition.
+
+::: {.callout-warning}
+Avec un faible nombre de réplicats biologiques, ces comparaisons sont **descriptives**.
+Une inférence formelle (p. ex. `propeller`/`speckle` ou un modèle Dirichlet-multinomial)
+nécessite davantage d'échantillons par condition.
+:::
+:::
+
+```{r}
+#| label: diff-abundance
+#| fig-width: 16
+#| fig-height: 8
+
+abund_df <- fa_meta %>%
+  dplyr::count(time, condition, sample, annot_consensus, name = "n") %>%
+  dplyr::group_by(time, sample) %>%
+  dplyr::mutate(prop = n / sum(n)) %>%
+  dplyr::ungroup()
+
+ggplot(abund_df, aes(x = condition, y = prop, fill = condition)) +
+  stat_summary(fun = mean, geom = "col", width = 0.6, alpha = 0.7) +
+  geom_jitter(width = 0.12, size = 1.8, shape = 21, colour = "black") +
+  scale_fill_manual(values = cond_cols) +
+  facet_grid(time ~ annot_consensus, scales = "free_y") +
+  theme_bw(base_size = 9) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1),
+        legend.position = "bottom",
+        strip.text.x = element_text(size = 7)) +
+  labs(x = NULL, y = "Proportion (par échantillon)", fill = "Condition",
+       title = "Abondance des types cellulaires — Ctrl vs FA, par temps")
+```
+
+```{r}
+#| label: diff-abundance-table
+
+abund_summary <- abund_df %>%
+  dplyr::group_by(time, annot_consensus, condition) %>%
+  dplyr::summarise(mean_prop = mean(prop), n_samples = dplyr::n(), .groups = "drop") %>%
+  tidyr::pivot_wider(names_from = condition, values_from = c(mean_prop, n_samples)) %>%
+  dplyr::mutate(
+    log2FC = round(log2((mean_prop_FA + 1e-4) / (mean_prop_Ctrl + 1e-4)), 3),
+    delta  = round(mean_prop_FA - mean_prop_Ctrl, 4)
+  ) %>%
+  dplyr::arrange(time, dplyr::desc(abs(delta)))
+
+DT::datatable(abund_summary,
+              options = list(scrollX = TRUE, pageLength = 20),
+              caption = "Différence de proportions (FA − Ctrl) par type et par temps")
+```
+
+---
+
+# Expression différentielle pseudobulk — Ctrl vs FA {#sec-pseudobulk}
+
+::: {.callout-note}
+Le **pseudobulk** agrège les comptes par échantillon avant le test différentiel : c'est
+l'approche recommandée pour le DE entre conditions en single-cell, car elle respecte la
+réplication biologique (l'échantillon, pas la cellule, est l'unité statistique) et
+contrôle la pseudo-réplication. On agrège ici par échantillon, puis on compare **Ctrl vs
+FA** à chaque temps avec **DESeq2**.
+
+::: {.callout-warning}
+DESeq2 n'est exécuté que si **≥ 2 échantillons par condition** sont disponibles pour le
+temps considéré. Dans le cas contraire, seul un fold-change descriptif est rapporté
+(non testable statistiquement).
+:::
+:::
+
+```{r}
+#| label: pseudobulk
+#| results: asis
+#| fig-width: 12
+#| fig-height: 8
+
+cache_path_pb <- file.path(params$cache_dir, "pseudobulk_list.rds")
+
+# ── Agrégation pseudobulk par échantillon ────────────────────────────────────
+if (file.exists(cache_path_pb)) {
+  pb_data <- readRDS(cache_path_pb)
+} else {
+  agg_list <- lapply(names(liger_list), function(grp) {
+    obj <- liger_list[[grp]]
+    obj[["RNA"]] <- JoinLayers(obj[["RNA"]])
+    agg <- tryCatch(
+      AggregateExpression(obj, assays = "RNA", group.by = "sample",
+                          slot = "counts")$RNA,
+      error = function(e) { message("[WARN] Aggregate ", grp, " : ", e$message); NULL })
+    agg
+  })
+  agg_list <- agg_list[!sapply(agg_list, is.null)]
+
+  # Métadonnée échantillon-niveau (condition/time/sex fixes par échantillon).
+  sample_meta <- fa_meta %>%
+    dplyr::distinct(sample, condition, time, sex)
+
+  # Fusion des matrices sur le gène commun.
+  common_genes <- Reduce(intersect, lapply(agg_list, rownames))
+  pb_mat <- do.call(cbind, lapply(agg_list, function(m) m[common_genes, , drop = FALSE]))
+  pb_data <- list(mat = pb_mat, meta = sample_meta)
+  saveRDS(pb_data, cache_path_pb)
+}
+
+pb_mat  <- pb_data$mat
+pb_meta <- pb_data$meta
+
+# Harmonisation des noms de colonnes (AggregateExpression peut préfixer/transformer).
+clean_names <- function(x) gsub("^RNA\\.|^g", "", x)
+colnames(pb_mat) <- make.unique(colnames(pb_mat))
+
+run_deseq_timepoint <- function(tp) {
+  meta_tp <- pb_meta %>% dplyr::filter(time == tp)
+  # Apparier les colonnes de la matrice aux échantillons du temps.
+  cols <- colnames(pb_mat)
+  match_idx <- sapply(meta_tp$sample, function(s)
+    which(grepl(s, cols, fixed = TRUE))[1])
+  keep <- !is.na(match_idx)
+  meta_tp <- meta_tp[keep, , drop = FALSE]
+  cols_tp <- cols[match_idx[keep]]
+  if (nrow(meta_tp) < 2) return(NULL)
+  mat_tp <- round(as.matrix(pb_mat[, cols_tp, drop = FALSE]))
+  colnames(mat_tp) <- meta_tp$sample
+
+  n_per_cond <- table(meta_tp$condition)
+  testable   <- HAS_DESEQ2 && all(c("Ctrl","FA") %in% names(n_per_cond)) &&
+                all(n_per_cond >= 2)
+
+  if (!testable) {
+    # Fold-change descriptif (CPM moyens).
+    cpm <- sweep(mat_tp, 2, colSums(mat_tp), "/") * 1e6
+    fc  <- data.frame(
+      gene  = rownames(cpm),
+      Ctrl  = rowMeans(cpm[, meta_tp$condition == "Ctrl", drop = FALSE]),
+      FA    = rowMeans(cpm[, meta_tp$condition == "FA",   drop = FALSE])
+    ) %>%
+      dplyr::mutate(log2FC = log2((FA + 1) / (Ctrl + 1))) %>%
+      dplyr::arrange(dplyr::desc(abs(log2FC)))
+    return(list(type = "descriptive", table = fc, meta = meta_tp))
+  }
+
+  coldata <- data.frame(condition = factor(meta_tp$condition, levels = c("Ctrl","FA")),
+                        sex       = meta_tp$sex,
+                        row.names = meta_tp$sample)
+  design  <- if (length(unique(coldata$sex)) > 1) ~ sex + condition else ~ condition
+  dds <- DESeq2::DESeqDataSetFromMatrix(countData = mat_tp,
+                                        colData   = coldata, design = design)
+  dds <- dds[rowSums(DESeq2::counts(dds)) >= 10, ]
+  dds <- DESeq2::DESeq(dds, quiet = TRUE)
+  res <- DESeq2::results(dds, contrast = c("condition","FA","Ctrl"))
+  res_df <- as.data.frame(res) %>%
+    tibble::rownames_to_column("gene") %>%
+    dplyr::arrange(padj)
+  list(type = "deseq2", table = res_df, meta = meta_tp)
+}
+
+for (tp in c("Div40", "Div80")) {
+  cat(paste0("\n\n## ", tp, "\n\n"))
+  out <- tryCatch(run_deseq_timepoint(tp), error = function(e) {
+    cat("::: {.callout-warning}\nÉchec pseudobulk : ", e$message, "\n:::\n\n", sep = ""); NULL })
+  if (is.null(out)) {
+    cat("::: {.callout-warning}\nPas assez d'échantillons appariés pour ce temps.\n:::\n\n")
+    next
+  }
+
+  cat(paste0("Échantillons : ",
+             paste(out$meta$sample, collapse = ", "), ".\n\n"))
+
+  if (out$type == "descriptive") {
+    cat("::: {.callout-warning}\n",
+        "Réplication insuffisante (ou DESeq2 absent) : fold-change **descriptif** ",
+        "uniquement, sans test statistique.\n:::\n\n", sep = "")
+    DT::datatable(head(out$table, 200),
+                  options = list(scrollX = TRUE, pageLength = 15),
+                  caption = paste0(tp, " — log2FC pseudobulk (FA/Ctrl), descriptif")) %>%
+      print()
+    writexl::write_xlsx(out$table, paste0("Pseudobulk_FAvsCtrl_", tp, "_descriptive.xlsx"))
+  } else {
+    res_df <- out$table
+    res_df$signif <- with(res_df, ifelse(!is.na(padj) & padj < 0.05 &
+                                          abs(log2FoldChange) > 1, "sig", "ns"))
+    n_up   <- sum(res_df$signif == "sig" & res_df$log2FoldChange > 0, na.rm = TRUE)
+    n_down <- sum(res_df$signif == "sig" & res_df$log2FoldChange < 0, na.rm = TRUE)
+
+    cat(paste0("DEG significatifs (padj < 0.05, |log2FC| > 1) : **",
+               n_up, "** ↑ dans FA, **", n_down, "** ↓ dans FA.\n\n"))
+
+    cat("### Volcano\n\n")
+    top_lab <- res_df %>% dplyr::filter(signif == "sig") %>% head(20)
+    print(
+      ggplot(res_df, aes(x = log2FoldChange, y = -log10(pmax(padj, 1e-300)),
+                         colour = signif)) +
+        geom_point(size = 1, alpha = 0.6) +
+        scale_colour_manual(values = c("sig" = "#D62728", "ns" = "grey70")) +
+        ggrepel::geom_text_repel(data = top_lab, aes(label = gene),
+                                 size = 3, max.overlaps = 20, colour = "black") +
+        geom_vline(xintercept = c(-1, 1), linetype = "dashed", colour = "grey40") +
+        geom_hline(yintercept = -log10(0.05), linetype = "dashed", colour = "grey40") +
+        theme_bw(base_size = 11) +
+        labs(x = "log2 FoldChange (FA / Ctrl)", y = "-log10(padj)", colour = NULL,
+             title = paste0(tp, " — Pseudobulk DESeq2 (FA vs Ctrl)"))
+    )
+
+    cat("\n\n### Table DEG\n\n")
+    print(DT::datatable(
+      res_df %>% dplyr::mutate(dplyr::across(where(is.numeric), ~round(.x, 4))),
+      options = list(scrollX = TRUE, pageLength = 15),
+      caption = paste0(tp, " — DESeq2 pseudobulk FA vs Ctrl")))
+    writexl::write_xlsx(res_df, paste0("Pseudobulk_FAvsCtrl_", tp, "_DESeq2.xlsx"))
+  }
+}
+```
+
+---
+
+# DEG par cluster {#sec-deg}
+
+::: {.callout-note}
+Marqueurs de cluster (`FindAllMarkers`). Heatmap des top 20 gènes par cluster.
+Export Excel + PDF par groupe.
+:::
+
+::: {.panel-tabset}
+
+```{r}
+#| label: deg
+#| results: asis
+#| fig-width: 20
+#| fig-height: 25
+
+for (grp in names(liger_list)) {
+  cat(paste0("\n\n## ", grp, "\n\n"))
+  cat("::: {.panel-tabset}\n\n")
+
+  obj <- liger_list[[grp]]
+  if ("scale.data" %in% Layers(obj[["RNA"]]))
+    obj[["RNA"]]@layers$scale.data <- NULL
+  obj[["RNA"]] <- JoinLayers(obj[["RNA"]])
+  obj <- ScaleData(obj, features = rownames(obj), assay = "RNA", verbose = FALSE)
+
+  deg_results <- FindAllMarkers(obj, only.pos = FALSE, min.pct = 0.1,
+                                logfc.threshold = 0.1, verbose = FALSE)
+
+  cat("### Heatmap\n\n")
+  top_genes <- deg_results |>
+    group_by(cluster) |>
+    slice_max(avg_log2FC, n = 20) |>
+    pull(gene)
+  p <- DoHeatmap(obj, features = top_genes, size = 6) +
+    NoLegend() + theme(axis.text.y = element_text(size = 6))
+  print(p)
+  ggsave(paste0("Heatmap_Liger_", grp, ".pdf"), p,
+         width = 4000, height = 5000, units = "px")
+  writexl::write_xlsx(deg_results, paste0("DEG_Liger_", grp, ".xlsx"))
+
+  cat("\n\n### DEG table\n\n")
+  print(DT::datatable(
+    deg_results |> arrange(cluster, desc(avg_log2FC)),
+    options = list(scrollX = TRUE, pageLength = 20)
+  ))
+
+  cat("\n\n:::\n\n")
+}
+```
+
+:::
+
+---
+
+# Conclusions & limites {#sec-conclusions}
+
+::: {.callout-important title="Synthèse"}
+- **QC robuste** combinant doublets (scDblFinder), contamination ambiante (decontX) et
+  filtres standard, documenté par échantillon et par groupe.
+- **Intégration Liger (iNMF)** avec sélection de clustering **objectivée** (silhouette,
+  pureté DRG en diagnostic) plutôt qu'un choix de résolution arbitraire.
+- **Annotation consensus** multi-méthodes, avec score d'accord traçable cellule par
+  cellule — l'incertitude est explicite, pas masquée.
+- **Trajectoire** (Slingshot) et **cycle cellulaire** quantifient la maturation Div40 →
+  Div80.
+- **Lecture FA** centrée sur la biologie de la maladie (axe FXN / stress mitochondrial
+  et oxydatif), prolongée par l'**abondance différentielle** et le **DE pseudobulk**
+  Ctrl vs FA.
+:::
+
+::: {.callout-warning title="Limites & pistes"}
+- **Réplication biologique** : les comparaisons Ctrl vs FA (abondance, pseudobulk) ne
+  sont solides que si plusieurs échantillons indépendants existent par condition. À
+  défaut, les résultats sont indicatifs.
+- **Confusion sexe / condition** : vérifier que `sex` n'est pas confondu avec
+  `condition` ; le design pseudobulk inclut `sex` en covariable quand c'est possible.
+- **Annotation de référence** : `HumanPrimaryCellAtlas` (SingleR) n'est pas spécifique
+  aux DRG ; un atlas DRG dédié (p. ex. données humaines adultes) affinerait les labels.
+- **Intégration inter-groupes** : une intégration unique des 4 groupes (puis DA/DE
+  conditionnels) offrirait un espace commun ; la stratégie actuelle compare des UMAP
+  séparés.
+- **Pistes** : analyse de communication cellulaire (CellChat/LIANA), inférence de
+  régulons (SCENIC), et enrichissement fonctionnel (GSEA/`clusterProfiler`) des DEG FA.
+:::
+
+---
+
+# Méthodes & outils {#sec-methods}
+
+::: {.callout-note collapse="true"}
+- **Lecture / objet** : Seurat (v5).
+- **QC** : scDblFinder (doublets), decontX/celda (RNA ambiant), filtres nFeature/%MT.
+- **Intégration** : rliger (iNMF) ; sélection de gènes HVG (vst) ∪ marqueurs DRG.
+- **Clustering** : graphe Louvain (Seurat) ; sélection par silhouette (cluster) et
+  pureté biologique DRG.
+- **Annotation** : SingleR + celldex, ScType (signatures custom), module scores
+  (AddModuleScore) → vote consensus.
+- **Trajectoire** : slingshot.
+- **DE** : FindAllMarkers (cluster) ; DESeq2 (pseudobulk Ctrl vs FA).
+- **Signatures marqueurs** : compilations Vania, Tian, Deepika *et al.* et signatures
+  DRG de la littérature.
+:::
+
+---
+
+# Session Info {#sec-session}
+
+```{r}
+#| label: session-info
+#| code-fold: false
+
+sessionInfo()
+```
+
